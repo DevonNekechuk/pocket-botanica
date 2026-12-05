@@ -1,0 +1,18 @@
+# Pocket Botanica — intro screen palette (Mode 1, 4bpp, 16 colors)
+# 0-3: background gradient (dark), 4-7: leaf greens, 8-9: blush tips, 10-12: pot/soil, 15: text
+#050E08
+#0F1F14
+#1A3424
+#2A4A38
+#3A6A42
+#5A9A58
+#8AC474
+#B8DCA0
+#C88040
+#E8A060
+#D08050
+#D09060
+#E8B078
+#8A5A33
+#6B421F
+#F8F8F8

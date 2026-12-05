@@ -1,0 +1,26 @@
+# ---- build intermediates (game) ----
+game/*.obj
+game/*.ps
+game/src/*.obj
+game/src/*.ps
+game/src/main.asm
+game/hdr.obj
+game/data.obj
+game/*.sym
+game/*.symfull
+game/*.sfc
+game/*.szsnes/
+game/soundbank.obj
+game/soundbank.bnk
+
+# ---- vendored toolchain ----
+# /pvsneslib/ is an upstream git clone (nested repo); we do not track it. The
+# patched gfx converter is vendored separately at /tools/gfx4snes (tracked).
+/pvsneslib/
+# pvsneslib-home/ is the active toolchain; skip its examples/template.
+pvsneslib-home/pvsneslib/snes-examples/
+pvsneslib-home/pvsneslib/vscode-template/
+
+# ---- OS / editor noise ----
+.DS_Store
+*.swp

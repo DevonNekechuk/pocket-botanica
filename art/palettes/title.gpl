@@ -1,0 +1,19 @@
+# Pocket Botanica — title screen palette (Mode 1, 4bpp, 16 colors)
+# Title colors: yellow "Pocket", green "Botanica", purple outline, pink flowers, dark table, leaf accents
+# Index 0 = transparent (unused in title bg, but required by convention)
+#000000
+#FEDC00
+#6BE440
+#4A8A2E
+#7A5C9A
+#2A3A4A
+#1A1A28
+#E8B8C8
+#D08050
+#C89058
+#8A5A33
+#F0E8D8
+#E8D8A8
+#B0D8E8
+#FFFFFF
+#5A9A58

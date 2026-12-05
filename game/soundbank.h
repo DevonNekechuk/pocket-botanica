@@ -1,0 +1,10 @@
+// snesmod soundbank definitions
+
+#ifndef __SOUNDBANK_DEFINITIONS__
+#define __SOUNDBANK_DEFINITIONS__
+
+#define MOD_POCKET_BOTANICA_RELAXED     	0
+#define MOD_POCKET_BOTANICA_RELAXED_SIZE	44137
+
+
+#endif // __SOUNDBANK_DEFINITIONS__

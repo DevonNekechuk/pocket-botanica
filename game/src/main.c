@@ -1,0 +1,2478 @@
+/*---------------------------------------------------------------------------------
+
+    Pocket Botanica - Core Game Loop v0.5
+    Location system + Hub + Daily cycle + Sleep/Save (C89 compliant)
+
+    v0.5 additions (per IMPLEMENTATION_SPEC.md):
+      - Arrange mode: slot grid, move/swap plants, plant from seed stock,
+        adjacency bonus display
+      - Water mode: once-per-day watering, growth stages 0->3, mature
+        plants yield 1 seed of their species, +1 dew per plant + per
+        same-species adjacency pair
+      - Shop mode: 5 random items per visit, buy seeds/equipment,
+        sell duplicate seeds at half price
+      - Encyclopedia: 40 species in 8 sets, discovered tracking,
+        paged list + detail screen
+      - L/R travel between unlocked locations + location reveal banner
+      - STATE_TRANSITION now actually used (forest "clear cut" -> hub)
+      - Title screen save-slot select; SAVE_SIZE matches the real struct
+        size (was 148 vs 205, truncating saves)
+
+    5 growing locations: Windowsill -> Office -> Patio -> Basement -> Greenhouse
+    6 menu options: Arrange, Water, Shop, Encyclopedia, Forest, Sleep
+    Day-based growth (Stardew-style)
+    2 save slots, manual "Go To Sleep"
+
+---------------------------------------------------------------------------------*/
+#include <snes.h>
+#include <snes/input.h>
+
+#include "soundbank.h"
+#include "res/windowsill.inc"
+#include "res/title_bg.inc"
+#include "res/succulent_01.inc"
+
+extern char SOUNDBANK__;
+
+/*===============================================================================
+ * Constants
+=================================================================================*/
+
+#define NUM_LOCATIONS  5
+#define MAX_PLANTS     64
+#define NUM_SPECIES    40
+#define NUM_SETS       8
+#define SET_SIZE       5
+#define MENU_COUNT     6
+
+/*===============================================================================
+ * VRAM layout (word addresses, 0x0000-0x7FFF).
+ *
+ * BG character bases must be 0x1000-word aligned (4-bit register field), and
+ * BG tilemap bases must be 0x400-word aligned. Nothing may reach 0x8000: the
+ * PPU address is 15 bits, so 0x8000 wraps to 0x0000. Large uploads (title,
+ * hub art, font, sprites) are always performed with the screen force-blanked
+ * because the PPU ignores VRAM writes during active display.
+ *
+ *   0x0800-0x0A00  sprite tiles (OBJ name base 0; OAM tile number 128)
+ *   0x1000-0x39B0  title background tiles
+ *   0x4000-0x45C0  location (hub) background tiles
+ *   0x5000-0x5600  console font tiles (96 glyphs, chars 0x20-0x7F)
+ *   0x5600-0x5690  panel box tiles, chars 96..104 (see text_panel)
+ *   0x5800-0x5C00  console text tilemap (what BG1 displays)
+ *   0x6800-0x6C00  background tilemap (title and hub share it)
+ *   0x7800-0x7C00  throwaway text tilemap (NMI writes here; see text_commit)
+ ===============================================================================*/
+#define VRAM_SPRITE_TILES  0x0800
+#define VRAM_TITLE_TILES   0x1000
+#define VRAM_ART_TILES     0x4000
+#define VRAM_FONT_TILES    0x5000
+#define VRAM_BOX_TILES     0x5600   /* 9 panel tiles, chars 96..104         */
+#define VRAM_TEXT_MAP      0x5800
+#define VRAM_ART_MAP       0x6800
+#define VRAM_TEXT_SCRATCH  0x7800
+
+/* OAM tile number for the first sprite tile: VRAM byte offset / 16 */
+#define SPRITE_TILE_BASE   (VRAM_SPRITE_TILES / 16)
+
+/* Slot grid geometry (text grid + sprite placement) */
+#define GRID_COLS      4
+#define GRID_ROWS      5
+
+/* Shop */
+#define SHOP_STOCK     5
+#define SHOP_POOL_SIZE 44
+
+/* Encyclopedia */
+#define ENC_PER_PAGE   8
+#define ENC_PAGES      5
+
+/* Location IDs */
+typedef enum {
+    LOC_WINDOWSILL  = 0,
+    LOC_OFFICE      = 1,
+    LOC_PATIO       = 2,
+    LOC_BASEMENT    = 3,
+    LOC_GREENHOUSE  = 4
+} location_id_t;
+
+/* Hub screen modes (menu sub-screens) */
+typedef enum {
+    HUB_MODE_MAIN    = 0,
+    HUB_MODE_ARRANGE = 1,
+    HUB_MODE_WATER   = 2,
+    HUB_MODE_SHOP    = 3,
+    HUB_MODE_ENC     = 4
+} hub_mode_t;
+
+/* Arrange substates (SPEC 1) */
+#define ARRANGE_IDLE    0
+#define ARRANGE_SELECT  1
+#define ARRANGE_PLACE   2
+#define ARRANGE_PLANT   3
+
+/* Water substates (SPEC 2) */
+#define WATER_INIT      0
+#define WATER_ANIM      1
+#define WATER_RESULT    2
+
+/* Transition types */
+#define TRANS_CLEARCUT  0
+
+/* Location unlock thresholds (day count) */
+static const u8 location_unlock_day[NUM_LOCATIONS] = { 1, 10, 25, 50, 100 };
+
+/* Location slot counts (all multiples of GRID_COLS) */
+static const u8 location_slots[NUM_LOCATIONS] = { 8, 8, 12, 16, 20 };
+
+/* Menu IDs */
+typedef enum {
+    MENU_ARRANGE  = 0,
+    MENU_WATER    = 1,
+    MENU_SHOP     = 2,
+    MENU_ENC      = 3,
+    MENU_FOREST   = 4,
+    MENU_SLEEP    = 5
+} menu_id_t;
+
+/* Menu text */
+static const char *menu_text[MENU_COUNT] = {
+    "Arrange", "Water", "Shop", "Encyclopedia", "Forest", "Sleep"
+};
+
+/* Location names */
+static const char *location_name[NUM_LOCATIONS] = {
+    "Windowsill Hub",
+    "Office Grow Station",
+    "Patio Trolley",
+    "Basement Grow Room",
+    "The Greenhouse"
+};
+
+/* Species names */
+static const char *species_name[NUM_SPECIES] = {
+    "Aloe", "Barrel Cactus", "Bird's Nest", "Blue Star", "Burro's Tail",
+    "Crown of Thorns", "Dragon Tree", "Elephant Bush", "Echeveria", "Fastian",
+    "Giant's Spine", "Haworthia", "Ice Plant", "Jude Plant", "Kalanchoe",
+    "Lithops", "Mammoth Pine", "Nerve Plant", "Ox-Tongue", "Panda Plant",
+    "Queen Victoria", "Rosette", "Snake Plant", "String of Hearts",
+    "Trailing Donkey", "Unicorn Plant", "Variegated", "Wishbone",
+    "Xerosiphobes", "Yucca", "Zebra Plant", "African Milk", "Bunny Ear",
+    "Copper Spots", "Devil's Backbone", "Elephant Foot", "Fairy Wings",
+    "Ghost Plant", "Hens & Chicks", "Ivory Tree"
+};
+
+/* Species short descriptions (encyclopedia, SPEC 4) */
+static const char *species_desc[NUM_SPECIES] = {
+    "Staple rosette. Easy.",
+    "Round and cheerful.",
+    "Tufted little crown.",
+    "Cool blue rosette.",
+    "Trailing coin beads.",
+    "Spiky but sweet.",
+    "Tall succulent tree.",
+    "Dense green foliage.",
+    "Classic layered rosette.",
+    "Fast and friendly.",
+    "Bold giant ribs.",
+    "Striped and tidy.",
+    "Pale, icy leaves.",
+    "Glossy lucky jade.",
+    "Drooping flower buds.",
+    "Looks like a pebble.",
+    "Chunky pine scales.",
+    "Variegated nerves.",
+    "Broad, bold leaves.",
+    "Fuzzy panda fur.",
+    "Elegant crown.",
+    "Perfect spiral form.",
+    "Tall upright blades.",
+    "Tiny heart leaves.",
+    "Long ear-like dangles.",
+    "Mystic single horn.",
+    "Painted two tones.",
+    "Lucky little bones.",
+    "Rare desert ghost.",
+    "Sharp fan of spines.",
+    "Striped like a zebra.",
+    "Oozes milky sap.",
+    "Soft rounded ears.",
+    "Shiny copper freckles.",
+    "Wavy red stems.",
+    "Giant knobbly tuber.",
+    "Delicate wing leaves.",
+    "Fades to silver.",
+    "Clutches of rosettes.",
+    "Slow ivory trunk."
+};
+
+/* Growth stage labels */
+static const char *stage_text[4] = { "Sprout", "Growing", "Almost", "Mature" };
+
+/* Bug 1 fix: slot positions moved to file scope (were static inside
+ * hub_update, risking duplicate symbols if copied to other functions). */
+static const s16 slot_x[4] = { 24, 72, 120, 168 };
+static const s16 slot_y[2] = { 88, 138 };
+
+/*===============================================================================
+ * Save data structure (205 bytes per slot)
+=================================================================================*/
+
+typedef struct {
+    /* Player state */
+    u16   dew;
+    u16   day;
+    u16   total_dew;
+    u8    current_loc;
+    u8    pad0;
+
+    /* Plants (64 slots) */
+    u8    plants[MAX_PLANTS];
+    u8    stages[MAX_PLANTS];
+
+    /* Unlock tracking */
+    u8    discovered[5];
+    u8    loc_unlocked;
+    u8    set_bonuses;
+    u8    fertilizer;
+
+    /* Inventory (equipment counts) */
+    u8    pots_owned;
+    u8    soils_owned;
+    u8    scenery_owned;
+
+    /* Seed stock */
+    u8    seed_stock[NUM_SPECIES];
+
+    /* Today's tracking (watered_today = per-location bitmask) */
+    u8    watered_today;
+    u8    visited_today;
+    u8    plant_watered[8];
+
+    /* Metadata */
+    u8    pad1[7];
+    u8    checksum;
+} savegame_t;
+
+/* Fix: SAVE_SIZE must match the real struct size (205 bytes). v0.4 used 148,
+ * which truncated the SRAM copy at scenery_owned, silently losing seed stock,
+ * watered_today and the checksum on every save. */
+#define SAVE_SIZE      ((u16)sizeof(savegame_t))
+
+/* Static save buffers (2 slots) */
+static savegame_t saves[2];
+
+/* Forest tree grid positions */
+static const s16 forest_tree_x[8] = { 32, 64, 96, 128, 160, 192, 224, 144 };
+static const s16 forest_tree_y[8] = { 40, 80, 120, 50, 100, 140, 60, 90 };
+
+/*===============================================================================
+ * Game state
+=================================================================================*/
+
+typedef enum {
+    STATE_TITLE      = 0,
+    STATE_HUB        = 1,
+    STATE_FOREST     = 2,
+    STATE_SLEEP      = 3,
+    STATE_TRANSITION = 4
+} game_state_t;
+
+static u8 game_state = STATE_TITLE;
+static savegame_t *save = &saves[0];
+static u8 save_slot = 0;
+static u8 menu_cursor = MENU_ARRANGE;
+static u8 hub_mode = HUB_MODE_MAIN;
+
+/* Arrange mode state (SPEC 1) */
+static u8 arrange_sub = ARRANGE_IDLE;
+static u8 arrange_cur = 0;    /* grid cursor slot */
+static u8 arrange_src = 0;    /* slot being moved (or -1 when planting) */
+static u8 arrange_seed_cur = 0; /* index into in-stock seed list */
+
+/* Water mode state (SPEC 2) */
+static u8 water_sub = WATER_INIT;
+static u8 water_timer = 0;
+static u8 water_count = 0;
+static u8 water_dew = 0;
+static u8 water_seeds = 0;
+
+/* Shop (SPEC 3) */
+typedef enum {
+    ITEM_SEED = 0,
+    ITEM_POT,
+    ITEM_SOIL,
+    ITEM_FERT,
+    ITEM_SCEN
+} shop_type_t;
+
+typedef struct {
+    u8 type;
+    u8 id;
+    u8 price;
+    u8 stock;
+} shop_item_t;
+
+/* Shop catalog: 40 seeds (price 1-3) + 4 equipment items (SPEC 3) */
+static const shop_item_t shop_pool[SHOP_POOL_SIZE] = {
+    { ITEM_SEED,  0, 1, 3 }, { ITEM_SEED,  1, 2, 3 }, { ITEM_SEED,  2, 3, 3 },
+    { ITEM_SEED,  3, 1, 3 }, { ITEM_SEED,  4, 2, 3 }, { ITEM_SEED,  5, 3, 3 },
+    { ITEM_SEED,  6, 1, 3 }, { ITEM_SEED,  7, 2, 3 }, { ITEM_SEED,  8, 3, 3 },
+    { ITEM_SEED,  9, 1, 3 }, { ITEM_SEED, 10, 2, 3 }, { ITEM_SEED, 11, 3, 3 },
+    { ITEM_SEED, 12, 1, 3 }, { ITEM_SEED, 13, 2, 3 }, { ITEM_SEED, 14, 3, 3 },
+    { ITEM_SEED, 15, 1, 3 }, { ITEM_SEED, 16, 2, 3 }, { ITEM_SEED, 17, 3, 3 },
+    { ITEM_SEED, 18, 1, 3 }, { ITEM_SEED, 19, 2, 3 }, { ITEM_SEED, 20, 3, 3 },
+    { ITEM_SEED, 21, 1, 3 }, { ITEM_SEED, 22, 2, 3 }, { ITEM_SEED, 23, 3, 3 },
+    { ITEM_SEED, 24, 1, 3 }, { ITEM_SEED, 25, 2, 3 }, { ITEM_SEED, 26, 3, 3 },
+    { ITEM_SEED, 27, 1, 3 }, { ITEM_SEED, 28, 2, 3 }, { ITEM_SEED, 29, 3, 3 },
+    { ITEM_SEED, 30, 1, 3 }, { ITEM_SEED, 31, 2, 3 }, { ITEM_SEED, 32, 3, 3 },
+    { ITEM_SEED, 33, 1, 3 }, { ITEM_SEED, 34, 2, 3 }, { ITEM_SEED, 35, 3, 3 },
+    { ITEM_SEED, 36, 1, 3 }, { ITEM_SEED, 37, 2, 3 }, { ITEM_SEED, 38, 3, 3 },
+    { ITEM_SEED, 39, 1, 3 },
+    { ITEM_POT,  0, 5, 4 },
+    { ITEM_SOIL, 0, 3, 4 },
+    { ITEM_FERT, 0, 4, 3 },
+    { ITEM_SCEN, 0, 2, 4 }
+};
+
+static const char *equip_name[4]  = { "Terracotta Pot", "Rich Soil", "Fertilizer", "Scenery Piece" };
+/* Short labels for the shop's right-hand list (must fit at column 18) */
+static const char *equip_short[4] = { "Pot", "Soil", "Fert", "Decor" };
+static const char *equip_desc[4]  = { "Sturdy +1 slot pot.", "+1 growth per water.", "Boosts adjacency bonus.", "Cosmetic charm." };
+
+static shop_item_t shop_items[SHOP_STOCK];
+static u8 shop_cursor = 0;
+static char shop_msg[32];
+
+/* Encyclopedia (SPEC 4) */
+static u8 enc_sub = 0;      /* 0: list, 1: detail */
+static u8 enc_page = 0;     /* 0..ENC_PAGES-1 */
+static u8 enc_cursor = 0;   /* 0..ENC_PER_PAGE-1 within page */
+
+/* Forest minigame state */
+static u8 forest_tree_count = 0;
+static u8 forest_trees[8];
+static u8 forest_health[8];
+static u8 forest_alive[8];
+static s8 forest_target = -1;
+
+/* Transition state (Bug 6: now actually entered) */
+static u8 transition_timer = 0;
+static u8 transition_dest = STATE_HUB;
+static u8 transition_type = TRANS_CLEARCUT;
+static u8 transition_dew = 0;
+
+/* Location reveal banner (SPEC 5) */
+static u8 reveal_timer = 0;
+static u8 reveal_loc = 0;
+static u8 reveal_new = 0;
+
+/* Music flag */
+static u8 music_playing = 0;
+
+/* Title screen sub-state */
+static u8 title_substate = 0;
+static u8 title_cursor = 0;
+
+/* Sleep screen sub-state */
+static u8 sleep_substate = 0;
+static u8 sleep_timer = 0;
+
+/* Forest sub-state */
+static u8 forest_substate = 0;
+
+/* Hub dirty flag (re-render BG only once) */
+static u8 hub_dirty = 1;
+
+/* Bug 3 fix: sprite gfx uploaded once, not per-plant / per-frame */
+static u8 succ_gfx_loaded = 0;
+
+/*===============================================================================
+ * Forward declarations
+=================================================================================*/
+static u8 get_slot_offset(u8 loc);
+static void new_save(void);
+static void hub_exit_to_main(void);
+static void enter_hub(void);
+static void load_location_bg(u8 loc);
+static void succ_gfx_load(void);
+static void text_overlay(void);
+static void draw_loc_sprites(u8 loc);
+static void travel_loc(s8 dir);
+
+/* Hub mode dispatch (defined below, called from hub_update / hub_main_update) */
+static void hub_main_update(void);
+static void arrange_enter(void);
+static void arrange_update(void);
+static void water_enter(void);
+static void water_update(void);
+static void shop_enter(void);
+static void shop_update(void);
+static void enc_enter(void);
+static void enc_update(void);
+static void forest_enter(void);
+static void sleep_enter(void);
+
+/*===============================================================================
+ * Helper functions
+=================================================================================*/
+
+/* Simple 16-bit LCG (mod 65536). The previous version used a 32-bit
+ * multiplier but stored only the low 16 bits, so the state never exceeded
+ * 0xFFFF and `>> 16` always returned 0 -> every "random" value was 0. */
+static u16 rand_state = 12345;
+
+static u16 rand_next(void)
+{
+    rand_state = (u16)(rand_state * 25173u + 13849u);
+    return rand_state;
+}
+
+static u8 rand_range(u8 lo, u8 hi)
+{
+    return lo + (rand_next() % (hi - lo + 1));
+}
+
+/* Bitmask helpers */
+static void set_bit(u8 *byte, u8 bit)
+{
+    *byte |= (1 << bit);
+}
+
+static void clear_bit(u8 *byte, u8 bit)
+{
+    *byte &= ~(1 << bit);
+}
+
+static u8 get_bit(u8 byte, u8 bit)
+{
+    return (byte >> bit) & 1;
+}
+
+static u8 popcount8(u8 b)
+{
+    u8 c = 0;
+    while (b != 0) {
+        c += (u8)(b & 1);
+        b >>= 1;
+    }
+    return c;
+}
+
+static void str_copy(char *dst, const char *src)
+{
+    while (*src != 0) {
+        *dst++ = *src++;
+    }
+    *dst = 0;
+}
+
+static u8 is_discovered(u8 species)
+{
+    if (species >= NUM_SPECIES) return 0;
+    return get_bit(save->discovered[species / 8], species % 8);
+}
+
+static void discover_species(u8 species)
+{
+    if (species >= NUM_SPECIES) return;
+    set_bit(&save->discovered[species / 8], species % 8);
+}
+
+static u8 get_slot_offset(u8 loc)
+{
+    u8 offset = 0;
+    u8 i;
+    for (i = 0; i < loc; i++) {
+        offset += location_slots[i];
+    }
+    return offset;
+}
+
+static u8 is_loc_unlocked(u8 loc)
+{
+    return get_bit(save->loc_unlocked, loc);
+}
+
+static void unlock_location(u8 loc)
+{
+    if (loc >= NUM_LOCATIONS) return;
+    set_bit(&save->loc_unlocked, loc);
+}
+
+static u8 loc_plant_count(u8 loc)
+{
+    u8 offset = get_slot_offset(loc);
+    u8 slots = location_slots[loc];
+    u8 i;
+    u8 cnt = 0;
+    for (i = 0; i < slots; i++) {
+        if (save->plants[offset + i] != 0) cnt++;
+    }
+    return cnt;
+}
+
+/* Same-species neighbors (up/down/left/right) of one slot (SPEC 1) */
+static u8 slot_adj_count(u8 loc, u8 slot)
+{
+    u8 offset = get_slot_offset(loc);
+    u8 slots = location_slots[loc];
+    u8 sp = save->plants[offset + slot];
+    u8 r, c, n;
+    u8 cnt = 0;
+
+    if (sp == 0) return 0;
+    r = slot / GRID_COLS;
+    c = slot % GRID_COLS;
+
+    if (c > 0) {
+        n = slot - 1;
+        if (save->plants[offset + n] == sp) cnt++;
+    }
+    if (c + 1 < GRID_COLS && slot + 1 < slots) {
+        n = slot + 1;
+        if (save->plants[offset + n] == sp) cnt++;
+    }
+    if (r > 0) {
+        n = slot - GRID_COLS;
+        if (save->plants[offset + n] == sp) cnt++;
+    }
+    if (slot + GRID_COLS < slots) {
+        n = slot + GRID_COLS;
+        if (save->plants[offset + n] == sp) cnt++;
+    }
+    return cnt;
+}
+
+/* Unordered same-species adjacent pairs in a location (water dew bonus) */
+static u8 loc_adj_pairs(u8 loc)
+{
+    u8 offset = get_slot_offset(loc);
+    u8 slots = location_slots[loc];
+    u8 i;
+    u8 cnt = 0;
+
+    for (i = 0; i < slots; i++)
+    {
+        u8 sp = save->plants[offset + i];
+        if (sp == 0) continue;
+        if (i % GRID_COLS + 1 < GRID_COLS && i + 1 < slots &&
+            save->plants[offset + i + 1] == sp)
+            cnt++;
+        if (i + GRID_COLS < slots && save->plants[offset + i + GRID_COLS] == sp)
+            cnt++;
+    }
+    return cnt;
+}
+
+static u8 discovered_count(void)
+{
+    u8 i;
+    u8 cnt = 0;
+    for (i = 0; i < 5; i++) {
+        cnt += popcount8(save->discovered[i]);
+    }
+    return cnt;
+}
+
+static u8 sets_complete(void)
+{
+    u8 s;
+    u8 i;
+    u8 cnt = 0;
+    for (s = 0; s < NUM_SETS; s++)
+    {
+        u8 ok = 1;
+        for (i = 0; i < SET_SIZE; i++) {
+            if (!is_discovered(s * SET_SIZE + i)) ok = 0;
+        }
+        if (ok) cnt++;
+    }
+    return cnt;
+}
+
+static u8 seed_count_in_stock(void)
+{
+    u8 i;
+    u8 cnt = 0;
+    for (i = 0; i < NUM_SPECIES; i++) {
+        if (save->seed_stock[i] > 0) cnt++;
+    }
+    return cnt;
+}
+
+static u8 nth_seed_in_stock(u8 n)
+{
+    u8 i;
+    u8 cnt = 0;
+    for (i = 0; i < NUM_SPECIES; i++)
+    {
+        if (save->seed_stock[i] == 0) continue;
+        if (cnt == n) return i;
+        cnt++;
+    }
+    return 0;
+}
+
+/* First 3 characters of a species name (compact grid codes) */
+static void species_code(u8 sp, char *buf)
+{
+    const char *n = species_name[sp];
+    buf[0] = n[0];
+    buf[1] = n[1];
+    buf[2] = n[2];
+    buf[3] = 0;
+}
+
+static u8 calc_checksum(const savegame_t *s)
+{
+    u8 sum = 0;
+    const u8 *bytes = (const u8 *)s;
+    u16 i;
+    for (i = 0; i < SAVE_SIZE - 1; i++) {
+        sum += bytes[i];
+    }
+    return sum;
+}
+
+/*===============================================================================
+ * Save/Load functions
+=================================================================================*/
+
+static void save_game(u8 slot)
+{
+    save->checksum = calc_checksum(save);
+    if (slot == 0) {
+        consoleCopySramWithOffset((u8 *)save, SAVE_SIZE, 0);
+    } else {
+        consoleCopySramWithOffset((u8 *)save, SAVE_SIZE, SAVE_SIZE);
+    }
+}
+
+static void load_game(u8 slot)
+{
+    if (slot == 0) {
+        consoleLoadSramWithOffset((u8 *)save, SAVE_SIZE, 0);
+    } else {
+        consoleLoadSramWithOffset((u8 *)save, SAVE_SIZE, SAVE_SIZE);
+    }
+    if (save->checksum != calc_checksum(save)) {
+        new_save();
+    }
+}
+
+/* Probe a slot without touching the active save. Returns 0 when the slot
+ * holds no valid save, otherwise the saved day count (clamped to 255). */
+static u8 slot_probe_day(u8 slot)
+{
+    savegame_t probe;
+    u8 *buf = (u8 *)&probe;
+    u16 day;
+
+    if (slot == 0) {
+        consoleLoadSramWithOffset(buf, SAVE_SIZE, 0);
+    } else {
+        consoleLoadSramWithOffset(buf, SAVE_SIZE, SAVE_SIZE);
+    }
+    if (probe.checksum != calc_checksum(&probe)) return 0;
+    day = probe.day;
+    if (day > 255) day = 255;
+    return (u8)day;
+}
+
+static void new_save(void)
+{
+    u8 *bytes = (u8 *)save;
+    u16 i;
+    u8 offset;
+
+    for (i = 0; i < SAVE_SIZE; i++) {
+        bytes[i] = 0;
+    }
+
+    save->dew = 10;
+    save->day = 1;
+    save->total_dew = 0;
+    save->current_loc = LOC_WINDOWSILL;
+    save->loc_unlocked = 1;
+
+    offset = get_slot_offset(LOC_WINDOWSILL);
+    save->plants[offset + 0] = 1;      /* Barrel Cactus */
+    save->stages[offset + 0] = 0;
+    save->plants[offset + 1] = 8;      /* Echeveria */
+    save->stages[offset + 1] = 0;
+
+    save->seed_stock[1] = 3;
+    save->seed_stock[8] = 3;
+    save->checksum = calc_checksum(save);
+}
+
+/*===============================================================================
+ * Background loading
+=================================================================================*/
+
+/* Scratch buffer for runtime-patched BG2 map (32x32 words = 2048 bytes) */
+#define ART_MAP_MAX 2048
+static u8 art_map_buf[ART_MAP_MAX];
+
+/* v0.5 rendering fix: copy a gfx4snes .map into scratch, patching every
+ * tilemap word's palette field (bits 10-12) to palette group 1 so the
+ * art uses CGRAM colors 16-31 instead of colliding with the text font
+ * palette (colors 0-15). SNES BG tilemap word: bits 0-9 tile number,
+ * bits 10-12 palette, bit 13 priority, bits 14-15 flip. */
+static void map_copy_patch_pal(const u8 *src, u16 map_size)
+{
+    u16 i;
+    u16 w;
+    u16 n = map_size;
+
+    if (n > ART_MAP_MAX) n = ART_MAP_MAX;
+
+    for (i = 0; i + 1 < n; i += 2)
+    {
+        w = (u16)src[i] | ((u16)src[i + 1] << 8);
+        w = (u16)((w & 0xE3FF) | 0x0400);   /* palette = 1 */
+        art_map_buf[i] = (u8)(w & 0xFF);
+        art_map_buf[i + 1] = (u8)(w >> 8);
+    }
+}
+
+static void load_background(const void *tile_data, const void *pal_data,
+                            const void *map_data, u16 til_size,
+                            u16 pal_size, u16 map_size)
+{
+    /* Art on BG2 (mode 1: 16-color), palette group 1 (CGRAM 16-31),
+     * tiles 0x4000, map 0x6800. BG1 is the text layer.
+     * The PPU ignores VRAM writes during active display, so the whole
+     * upload runs with the screen force-blanked; setScreenOn() restores it
+     * at the next vblank. */
+    setScreenOff();
+
+    bgInitTileSet(1, (void *)tile_data, (void *)pal_data, 1,
+                  til_size, pal_size, BG_16COLORS, VRAM_ART_TILES);
+    map_copy_patch_pal((const u8 *)map_data, map_size);
+    bgInitMapSet(1, art_map_buf, map_size, SC_32x32, VRAM_ART_MAP);
+    bgSetEnable(1);                      /* sleep's clear_bg() disables BG2 */
+
+    setScreenOn();
+}
+
+/* SPEC 5: per-location background switching.
+ * Only the Windowsill art exists so far; every location falls back to it
+ * until office/patio/basement/greenhouse tilesets are produced (see
+ * "Art Asset Requirements" in IMPLEMENTATION_SPEC.md). The switch gives the
+ * new art a one-line hook per location. */
+static void load_location_bg(u8 loc)
+{
+    switch (loc)
+    {
+        case LOC_WINDOWSILL:
+        /* case LOC_OFFICE:     load_background(&office_til, &office_pal, &office_map, ...);     TODO: new art
+         * case LOC_PATIO:      load_background(&patio_til, &patio_pal, &patio_map, ...);        TODO: new art
+         * case LOC_BASEMENT:   load_background(&basement_til, &basement_pal, &basement_map, ...); TODO: new art
+         * case LOC_GREENHOUSE: load_background(&greenhouse_til, &greenhouse_pal, &greenhouse_map, ...); TODO: new art
+         */
+        default:
+            load_background(&windowsill_til, &windowsill_pal, &windowsill_map,
+                            (&windowsill_tilend - &windowsill_til),
+                            (&windowsill_palend - &windowsill_pal),
+                            (u16)((u8 *)&windowsill_mapend - (u8 *)&windowsill_map));
+            break;
+    }
+}
+
+/*===============================================================================
+ * Screen clearing helpers
+=================================================================================*/
+
+static void clear_oam(void)
+{
+    u8 i;
+    for (i = 0; i < 64; i++) {
+        oamSet(i, 255, 255, 0, 0, 0, 0, 0);
+        oamSetEx(i, OBJ_SMALL, OBJ_HIDE);
+    }
+}
+
+static void clear_bg(void)
+{
+    /* Disable the art layer (BG2). Never touch BG1: it is the text layer. */
+    bgSetDisable(1);
+}
+
+/* One-time video setup.
+ *  - hardware BG mode 1 (BG1/BG2 16-color, BG3 4-color, no BG4)
+ *  - BG1 = text layer: font tiles 0x5000, text map 0x5800, palette group 0
+ *  - BG2 = art layer:  tiles 0x4000 / 0x1000, map 0x6800, palette group 1
+ *  - OBJ sprites on (setMode enables it in TM); sprite tiles 0x0800,
+ *    sprite palette = OBJ group 0 (CGRAM 128-143)
+ *  - BG3 disabled; BG1 + BG2 + OBJ remain enabled in REG_TM
+ * setMode() also re-enables NMI + auto-joypad, which spcBoot() disabled.
+ * The screen must still be force-blanked here: call setScreenOn() only
+ * after every initial VRAM upload is finished. */
+static void video_init(void)
+{
+    setMode(BG_MODE1, 0);
+    bgSetGfxPtr(0, VRAM_FONT_TILES);             /* BG1 font tiles */
+    bgSetMapPtr(0, VRAM_TEXT_MAP, SC_32x32);     /* BG1 text map */
+    bgSetDisable(2);                             /* BG3 off; BG1+BG2+OBJ on */
+}
+
+/*===============================================================================
+ * Text + sprite helpers
+=================================================================================*/
+
+/* Clear the RAM text tilemap. consoleDrawText() writes into
+ * scr_txt_font_map and marks it dirty; consoleVblank (the NMI handler)
+ * DMAs the whole map to VRAM once per frame. So the font and the hardware
+ * pointers are initialised once, and per frame we only clear this buffer.
+ * (The old code called consoleInitDefaultText() every frame, which forced
+ * the screen blank and re-uploaded the font mid-frame -> flicker.) */
+static void text_overlay(void)
+{
+    u16 *map = (u16 *)scr_txt_font_map;
+    u16 n = 0x800 / 2;
+
+    while (n != 0) {
+        *map++ = 0;
+        n--;
+    }
+
+    /* Mark the map dirty so consoleVblank() DMAs the cleared map even on
+     * screens that draw no text (e.g. the title, whose art has its own). */
+    scr_txt_dirty = 1;
+}
+
+/* Copy the finished RAM tilemap to the visible VRAM tilemap.
+ * Called immediately after WaitForVBlank(), i.e. at the start of vblank,
+ * before the buffer is cleared for the next frame. The library's NMI
+ * handler is pointed at a scratch VRAM tilemap (VRAM_TEXT_SCRATCH) so a
+ * long render that overruns into vblank cannot DMA a half-built map over
+ * the visible one. */
+static void text_commit(void)
+{
+    dmaCopyVram(scr_txt_font_map, VRAM_TEXT_MAP, 0x800);
+    scr_txt_dirty = 0;
+}
+
+/*---------------------------------------------------------------------------
+ * Text panels (v0.6: readability over the background art)
+ *
+ * A panel is a rectangle of nine custom 8x8 tiles (solid fill, frame bars,
+ * corners) written into the RAM text map with the same 0x2000 attribute
+ * consoleDrawText() uses, so panels commit together with the text. The tile
+ * pixels live in the free VRAM gap right after the 96-tile font block
+ * (0x5600 words) and are DMA'd once at init; map chars 96..104 fetch them
+ * from there (tile N data = box base + N*32 bytes).
+ *
+ * 4bpp planar note: tile bytes are ROW-MAJOR - each row is 4 bytes
+ * (plane0, plane1, plane2, plane3), bit 7 = leftmost pixel - and a pixel's
+ * color index is plane0 | plane1<<1 | plane2<<2 | plane3<<3. (An earlier
+ * build wrote these plane-major and every panel misrender; that, not the
+ * palette, was the bug.) Color index 0 is transparent (that is what lets
+ * the font read over the art); index 1 is the font's white, so the panel
+ * uses index 2 for its slate fill and index 3 for its light frame:
+ *   - fill: every pixel = index 2 -> solid slate box (palette word 2).
+ *   - frame: 2px bars = index 3   -> light frame  (palette word 3).
+ *
+ * Palette: text palette 0 word 2 = slate fill, word 3 = light frame
+ * (uploaded at init with dmaCopyCGram; consoleSetTextPal is unsafe from C
+ * here - it reads its stack args in the caller's accumulator mode).
+ *---------------------------------------------------------------------------*/
+
+/* Nine 8x8 4bpp panel tiles at chars 96..104 (VRAM 0x5600 words).
+ *
+ * SNES 4bpp tile bytes are ROW-MAJOR: each of the 8 rows is 4 consecutive
+ * bytes = plane0, plane1, plane2, plane3, and within a plane byte bit 7 is
+ * the leftmost pixel. (Writing them plane-major - 8 bytes per plane - was
+ * the source of every earlier "pinstripe"/invisible-fill misrender.)
+ *
+ * Color indices used (text palette 0): index 2 = slate fill, index 3 = light
+ * frame. Index 1 is reserved for the font's white glyphs, index 0 is
+ * transparent. A fill row is [00,FF,00,00] (index 2); a frame row is
+ * [FF,FF,00,00] (index 3). The frame is a 2px bar along each panel edge. */
+#define BOX_FILL    96
+#define BOX_TOP     97
+#define BOX_BOT     98
+#define BOX_LEFT    99
+#define BOX_RIGHT   100
+#define BOX_CTL     101
+#define BOX_CTR     102
+#define BOX_CBL     103
+#define BOX_CBR     104
+
+static const u8 box_tile_gfx[9 * 32] = {
+    /* FILL */
+    0xFF,0x00,0xFF,0x00,
+    0xFF,0x00,0xFF,0x00,
+    0xFF,0x00,0xFF,0x00,
+    0xFF,0x00,0xFF,0x00,
+    0xFF,0x00,0xFF,0x00,
+    0xFF,0x00,0xFF,0x00,
+    0xFF,0x00,0xFF,0x00,
+    0xFF,0x00,0xFF,0x00,
+    /* TOP */
+    0x00,0x00,0x00,0xFF,
+    0x00,0x00,0x00,0xFF,
+    0xFF,0x00,0xFF,0x00,
+    0xFF,0x00,0xFF,0x00,
+    0xFF,0x00,0xFF,0x00,
+    0xFF,0x00,0xFF,0x00,
+    0xFF,0x00,0xFF,0x00,
+    0xFF,0x00,0xFF,0x00,
+    /* BOT */
+    0xFF,0x00,0xFF,0x00,
+    0xFF,0x00,0xFF,0x00,
+    0xFF,0x00,0xFF,0x00,
+    0xFF,0x00,0xFF,0x00,
+    0xFF,0x00,0xFF,0x00,
+    0xFF,0x00,0xFF,0x00,
+    0x00,0x00,0x00,0xFF,
+    0x00,0x00,0x00,0xFF,
+    /* LEFT */
+    0x3F,0x00,0x3F,0xC0,
+    0x3F,0x00,0x3F,0xC0,
+    0x3F,0x00,0x3F,0xC0,
+    0x3F,0x00,0x3F,0xC0,
+    0x3F,0x00,0x3F,0xC0,
+    0x3F,0x00,0x3F,0xC0,
+    0x3F,0x00,0x3F,0xC0,
+    0x3F,0x00,0x3F,0xC0,
+    /* RIGHT */
+    0xFC,0x00,0xFC,0x03,
+    0xFC,0x00,0xFC,0x03,
+    0xFC,0x00,0xFC,0x03,
+    0xFC,0x00,0xFC,0x03,
+    0xFC,0x00,0xFC,0x03,
+    0xFC,0x00,0xFC,0x03,
+    0xFC,0x00,0xFC,0x03,
+    0xFC,0x00,0xFC,0x03,
+    /* CTL */
+    0x00,0x00,0x00,0xFF,
+    0x00,0x00,0x00,0xFF,
+    0x3F,0x00,0x3F,0xC0,
+    0x3F,0x00,0x3F,0xC0,
+    0x3F,0x00,0x3F,0xC0,
+    0x3F,0x00,0x3F,0xC0,
+    0x3F,0x00,0x3F,0xC0,
+    0x3F,0x00,0x3F,0xC0,
+    /* CTR */
+    0x00,0x00,0x00,0xFF,
+    0x00,0x00,0x00,0xFF,
+    0xFC,0x00,0xFC,0x03,
+    0xFC,0x00,0xFC,0x03,
+    0xFC,0x00,0xFC,0x03,
+    0xFC,0x00,0xFC,0x03,
+    0xFC,0x00,0xFC,0x03,
+    0xFC,0x00,0xFC,0x03,
+    /* CBL */
+    0x3F,0x00,0x3F,0xC0,
+    0x3F,0x00,0x3F,0xC0,
+    0x3F,0x00,0x3F,0xC0,
+    0x3F,0x00,0x3F,0xC0,
+    0x3F,0x00,0x3F,0xC0,
+    0x3F,0x00,0x3F,0xC0,
+    0x00,0x00,0x00,0xFF,
+    0x00,0x00,0x00,0xFF,
+    /* CBR */
+    0xFC,0x00,0xFC,0x03,
+    0xFC,0x00,0xFC,0x03,
+    0xFC,0x00,0xFC,0x03,
+    0xFC,0x00,0xFC,0x03,
+    0xFC,0x00,0xFC,0x03,
+    0xFC,0x00,0xFC,0x03,
+    0x00,0x00,0x00,0xFF,
+    0x00,0x00,0x00,0xFF
+};
+
+/* Text palette 0, 16 words: 0 transparent, 1 white (font glyphs), 2 slate
+ * panel fill, 3 light panel frame. Words 4-15 unused. The panel tiles use
+ * index 2/3; the font uses index 1, so the two never collide. */
+static const u16 text_pal_ext[16] = {
+    0x0000, 0x7FFF, 0x1883, 0x7BEF,
+    0x0000, 0x0000, 0x0000, 0x0000,
+    0x0000, 0x0000, 0x0000, 0x0000,
+    0x0000, 0x0000, 0x0000, 0x0000
+};
+
+/* Palette group 4 (CGRAM words 64-79) for the panel: word 0 transparent,
+ * word 1 = slate fill, word 5 = light frame. */
+static const u16 panel_pal[16] = {
+    0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x1862, 0x0000, 0x0000,
+    0x7F76, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000
+};
+
+#define TXT_ATTR    0x3000   /* group-4 palette (bits 10-12 = 4) + priority bit */
+
+/* Draw a bordered, shaded panel of w x h characters at (x, y) in the RAM
+ * text map (32x28 char units). Call after text_overlay() and before the
+ * consoleDrawText() calls whose area the panel backs. */
+static void text_panel(u8 x, u8 y, u8 w, u8 h)
+{
+    u16 *map = (u16 *)scr_txt_font_map;
+    u8 r, c;
+
+    if (w < 2 || h < 2) return;
+    if ((u8)(x + w) > 32) w = (u8)(32 - x);
+    if ((u8)(y + h) > 28) h = (u8)(28 - y);
+
+    for (r = 0; r < h; r++) {
+        for (c = 0; c < w; c++) {
+            u8 t;
+            if (r == 0 && c == 0)              t = BOX_CTL;
+            else if (r == 0 && c == w - 1)     t = BOX_CTR;
+            else if (r == h - 1 && c == 0)     t = BOX_CBL;
+            else if (r == h - 1 && c == w - 1) t = BOX_CBR;
+            else if (r == 0)                   t = BOX_TOP;
+            else if (r == h - 1)               t = BOX_BOT;
+            else if (c == 0)                   t = BOX_LEFT;
+            else if (c == w - 1)               t = BOX_RIGHT;
+            else                               t = BOX_FILL;
+            map[(u16)(y + r) * 32 + (x + c)] = TXT_ATTR | t;
+        }
+    }
+    scr_txt_dirty = 1;
+}
+
+/* Bug 3 fix: sprite gfx set uploaded once (first use), not per plant.
+ * Must be called with the screen force-blanked: the PPU ignores VRAM
+ * writes during active display. */
+static void succ_gfx_load(void)
+{
+    if (succ_gfx_loaded) return;
+    /* Sprite tiles at VRAM 0x0800 (OAM tile 128), disjoint from the
+     * title/art/font tiles and both tilemaps. Sprite palette -> OBJ
+     * group 0 (CGRAM 128-143). */
+    oamInitGfxSet(&succulent_01_til,
+                  (&succulent_01_tilend - &succulent_01_til),
+                  &succulent_01_pal,
+                  (&succulent_01_palend - &succulent_01_pal),
+                  0, VRAM_SPRITE_TILES, OBJ_SIZE16_L32);
+    succ_gfx_loaded = 1;
+}
+
+/* SPEC 6: species/stage -> sprite tile offset.
+ * Only succulent_01 (16x16) exists so far, so every species/stage maps to
+ * tile 0. When per-species growth-stage art is produced, return the stage's
+ * gfxoffset from here and load the combined sheet in succ_gfx_load(). */
+static u16 plant_gfx_offset(u8 species, u8 stage)
+{
+    (void)species;
+    (void)stage;
+    /* Sprite tiles live at VRAM 0x0800 (OBJ name base 0), so the OAM
+     * tile number is the byte offset / 16 = SPRITE_TILE_BASE.
+     * Only succulent_01 exists so far -> offset 0 within the sheet. */
+    return SPRITE_TILE_BASE;
+}
+
+/* Draw up to 8 plant sprites for a location (hub + water animation) */
+static void draw_loc_sprites(u8 loc)
+{
+    u8 offset = get_slot_offset(loc);
+    u8 slots = location_slots[loc];
+    u8 sprite_idx = 0;
+    u8 slot, row, col, sp, st;
+
+    succ_gfx_load();
+
+    for (slot = 0; slot < slots && sprite_idx < 8; slot++)
+    {
+        sp = save->plants[offset + slot];
+        if (sp == 0) continue;
+
+        st = save->stages[offset + slot];
+        row = slot / GRID_COLS;
+        col = slot % GRID_COLS;
+        if (row >= 2) row = 1;
+        if (col >= GRID_COLS) col = GRID_COLS - 1;
+
+        oamSet(sprite_idx, slot_x[col] - 8, slot_y[row] - 16, 3,
+               0, 0, plant_gfx_offset(sp, st), 0);
+        oamSetEx(sprite_idx, OBJ_SMALL, OBJ_SHOW);
+        sprite_idx++;
+    }
+
+    for (slot = (u8)sprite_idx; slot < 8; slot++)
+    {
+        oamSet(slot, 255, 255, 0, 0, 0, 0, 0);
+        oamSetEx(slot, OBJ_SMALL, OBJ_HIDE);
+    }
+}
+
+/*===============================================================================
+ * Hub flow helpers
+=================================================================================*/
+
+static void hub_exit_to_main(void)
+{
+    hub_mode = HUB_MODE_MAIN;
+    hub_dirty = 1;
+}
+
+static void enter_hub(void)
+{
+    hub_mode = HUB_MODE_MAIN;
+    menu_cursor = MENU_ARRANGE;
+    hub_dirty = 1;
+    reveal_timer = 180;
+    reveal_loc = save->current_loc;
+    reveal_new = 0;
+    game_state = STATE_HUB;
+}
+
+/* Travel to the next/previous unlocked location (SPEC 5 scene switching) */
+static void travel_loc(s8 dir)
+{
+    u8 loc = save->current_loc;
+    u8 i;
+
+    for (i = 0; i < NUM_LOCATIONS; i++)
+    {
+        loc = (u8)((loc + dir + NUM_LOCATIONS) % NUM_LOCATIONS);
+        if (is_loc_unlocked(loc)) break;
+    }
+
+    if (loc == save->current_loc) return;
+
+    save->current_loc = loc;
+    hub_dirty = 1;
+    reveal_timer = 180;
+    reveal_loc = loc;
+    reveal_new = (u8)(save->day == location_unlock_day[loc]);
+}
+
+/*===============================================================================
+ * Title screen (non-blocking state machine)
+=================================================================================*/
+
+static void title_enter(void)
+{
+    title_substate = 0;
+    title_cursor = 0;
+    music_playing = 0;
+}
+
+static void title_update(void)
+{
+    u16 pads = padsDown(0);
+    u8 i;
+    u8 has;
+
+    switch (title_substate)
+    {
+        case 0: /* Reload title art + (re)start music */
+            /* The sound driver was booted and the module loaded once in
+             * main(); spcBoot() must not be called again because it clears
+             * NMITIMEN and would hang WaitForVBlank(). */
+            if (!music_playing)
+            {
+                spcPlay(0);
+                spcSetModuleVolume(100);
+                music_playing = 1;
+            }
+
+            /* Title art on BG2, palette group 1 (CGRAM 16-31),
+             * tiles 0x1000 (0x1000..0x39B0, 21344 B), map 0x6800, palette
+             * nibble patched to 1. BG1 remains the text layer.
+             * VRAM writes are ignored during active display, so force-blank
+             * while uploading. */
+            setScreenOff();
+            bgInitTileSet(1, &title_bg_til, &title_bg_pal, 1,
+                          (&title_bg_tilend - &title_bg_til),
+                          (&title_bg_palend - &title_bg_pal),
+                          BG_16COLORS, VRAM_TITLE_TILES);
+            map_copy_patch_pal(&title_bg_map,
+                               (u16)((u8 *)&title_bg_mapend - (u8 *)&title_bg_map));
+            bgInitMapSet(1, art_map_buf,
+                         (u16)((u8 *)&title_bg_mapend - (u8 *)&title_bg_map),
+                         SC_32x32, VRAM_ART_MAP);
+            bgSetEnable(1);              /* sleep's clear_bg() disables BG2 */
+            setScreenOn();
+
+            title_substate = 1;
+            break;
+
+        case 1: /* Title, wait for button. The supplied title art already
+                   contains the logo and "Press Any Button To Start", so the
+                   text layer is cleared and left empty. */
+            text_overlay();
+
+            if (pads & (KEY_A | KEY_START))
+            {
+                title_cursor = 0;
+                title_substate = 2;
+            }
+            break;
+
+        case 2: /* Save slot select */
+        {
+            text_overlay();
+            text_panel(5, 7, 22, 9);     /* centered: (32-22)/2 = 5 */
+            consoleDrawText(7, 8, "Choose a save slot:");
+
+            for (i = 0; i < 2; i++)
+            {
+                has = slot_probe_day(i);
+                if (i == title_cursor)
+                {
+                    if (has) consoleDrawText(7, 10 + i, "Slot %d: Day %d", i + 1, has);
+                    else consoleDrawText(7, 10 + i, "Slot %d: empty", i + 1);
+                }
+                else
+                {
+                    if (has) consoleDrawText(9, 10 + i, "Slot %d: Day %d", i + 1, has);
+                    else consoleDrawText(9, 10 + i, "Slot %d: empty", i + 1);
+                }
+            }
+            consoleDrawText(6, 14, "A: choose   B: back");
+
+
+            if (pads & KEY_UP)
+            {
+                title_cursor = 1 - title_cursor;
+            }
+            else if (pads & KEY_DOWN)
+            {
+                title_cursor = 1 - title_cursor;
+            }
+            else if (pads & KEY_B)
+            {
+                title_substate = 1;
+            }
+            else if (pads & KEY_A)
+            {
+                save_slot = title_cursor;
+                save = &saves[save_slot];
+                has = slot_probe_day(save_slot);
+                if (has)
+                {
+                    title_substate = 3;
+                }
+                else
+                {
+                    new_save();
+                    save_game(save_slot);
+                    rand_state = (u16)(save->day * 1000 + 42);
+                    enter_hub();
+                }
+            }
+            break;
+        }
+
+        case 3: /* Continue or new game for the chosen slot */
+        {
+            has = slot_probe_day(save_slot);
+            text_overlay();
+            text_panel(2, 9, 28, 5);
+            consoleDrawText(4, 10, "Slot %d: Day %d", save_slot + 1, has);
+            consoleDrawText(4, 12, "A: Continue   B: New game");
+
+
+            if (pads & KEY_A)
+            {
+                load_game(save_slot);
+                rand_state = (u16)(save->day * 1000 + 42);
+                enter_hub();
+            }
+            else if (pads & KEY_B)
+            {
+                new_save();
+                save_game(save_slot);
+                rand_state = 1042;
+                enter_hub();
+            }
+            break;
+        }
+    }
+}
+
+/*===============================================================================
+ * Hub screen (dispatches to the active mode)
+=================================================================================*/
+
+static void hub_update(void)
+{
+    if (hub_dirty)
+    {
+        load_location_bg(save->current_loc);
+        hub_dirty = 0;
+    }
+
+    switch (hub_mode)
+    {
+        case HUB_MODE_ARRANGE:
+            arrange_update();
+            break;
+        case HUB_MODE_WATER:
+            water_update();
+            break;
+        case HUB_MODE_SHOP:
+            shop_update();
+            break;
+        case HUB_MODE_ENC:
+            enc_update();
+            break;
+        default:
+            hub_main_update();
+            break;
+    }
+}
+
+/* Main hub menu. Bug 2 fix: input is sampled exactly once per frame here
+ * (padsDown = fresh presses), then the screen is rendered. If a mode is
+ * entered we return before rendering the (now stale) menu. */
+static void hub_main_update(void)
+{
+    u16 pads = padsDown(0);
+    u8 i;
+    u8 cur_loc = save->current_loc;
+
+    /* Menu cursor */
+    if (pads & KEY_UP)
+    {
+        menu_cursor--;
+        if (menu_cursor >= MENU_COUNT) menu_cursor = MENU_COUNT - 1;
+    }
+    if (pads & KEY_DOWN)
+    {
+        menu_cursor++;
+        if (menu_cursor >= MENU_COUNT) menu_cursor = 0;
+    }
+
+    /* A: enter the selected mode */
+    if (pads & KEY_A)
+    {
+        switch (menu_cursor)
+        {
+            case MENU_ARRANGE:
+                arrange_enter();
+                break;
+            case MENU_WATER:
+                water_enter();
+                break;
+            case MENU_SHOP:
+                shop_enter();
+                break;
+            case MENU_ENC:
+                enc_enter();
+                break;
+            case MENU_FOREST:
+                forest_enter();
+                break;
+            case MENU_SLEEP:
+                sleep_enter();
+                break;
+        }
+        return; /* state changed; skip render */
+    }
+
+    /* L/R: travel between unlocked locations (replaces the old
+     * off-screen-menu L/R shortcuts, now that the menu is on-screen) */
+    if (pads & KEY_L) travel_loc(-1);
+    if (pads & KEY_R) travel_loc(+1);
+
+    /* Render: plants as sprites (up to 8), menu as text */
+    clear_oam();
+    draw_loc_sprites(cur_loc);
+
+    /* Bug 4 fix: consoleDrawText coordinates are character units
+     * (32 cols x 28 rows, 0..31 / 0..27). v0.4 drew the menu at rows
+     * 24..29, putting "Forest" and "Sleep" off-screen. Menu now sits
+     * at rows 20..25. */
+    text_overlay();
+    text_panel(1, 0, 18, 2);            /* status line */
+    text_panel(1, 19, 25, 9);           /* menu + footer */
+    consoleDrawText(2, 0, "Day %d   Dew: %d", save->day, save->dew);
+    consoleDrawText(2, 1, location_name[cur_loc]);
+
+    for (i = 0; i < MENU_COUNT; i++)
+    {
+        if (i == menu_cursor) {
+            consoleDrawText(2, 20 + i, ">");
+            consoleDrawText(4, 20 + i, menu_text[i]);
+        } else {
+            consoleDrawText(4, 20 + i, menu_text[i]);
+        }
+    }
+    consoleDrawText(2, 27, "A: select   L/R: travel");
+
+    /* Location reveal banner (SPEC 5) */
+    if (reveal_timer > 0)
+    {
+        reveal_timer--;
+        text_panel(3, 8, 24, 6);
+        consoleDrawText(6, 9, "---------");
+        consoleDrawText(4, 10, location_name[reveal_loc]);
+        if (reveal_new) {
+            consoleDrawText(4, 11, "New location unlocked!");
+        }
+        consoleDrawText(6, 12, "---------");
+    }
+
+}
+
+/*===============================================================================
+ * Arrange mode (SPEC 1)
+=================================================================================*/
+
+static void arrange_enter(void)
+{
+    arrange_sub = ARRANGE_IDLE;
+    arrange_cur = 0;
+    arrange_seed_cur = 0;
+    hub_mode = HUB_MODE_ARRANGE;
+}
+
+/* D-pad grid navigation for arrange_cur (shared by IDLE and SELECT) */
+static void arrange_grid_nav(u16 pads, u8 slots)
+{
+    u8 last_row;
+
+    if (pads & KEY_LEFT)
+    {
+        if (arrange_cur % GRID_COLS == 0) arrange_cur += (u8)(GRID_COLS - 1);
+        else arrange_cur--;
+    }
+    if (pads & KEY_RIGHT)
+    {
+        if (arrange_cur % GRID_COLS == GRID_COLS - 1) arrange_cur -= (u8)(GRID_COLS - 1);
+        else arrange_cur++;
+    }
+    if (pads & KEY_UP)
+    {
+        if (arrange_cur >= GRID_COLS) arrange_cur -= GRID_COLS;
+        else arrange_cur %= GRID_COLS;
+    }
+    if (pads & KEY_DOWN)
+    {
+        last_row = slots % GRID_COLS;
+        if (last_row == 0) last_row = GRID_COLS;
+        if (arrange_cur + GRID_COLS < slots) arrange_cur += GRID_COLS;
+        else arrange_cur = (u8)(slots - last_row);
+    }
+}
+
+static void arrange_render(void)
+{
+    u8 loc = save->current_loc;
+    u8 slots = location_slots[loc];
+    u8 offset = get_slot_offset(loc);
+    u8 cell, r, c;
+    u8 sp, st;
+    u8 nseeds;
+
+    clear_oam();
+    text_overlay();
+    text_panel(1, 0, 22, 2);            /* header */
+    text_panel(2, 2, 27, 7);            /* slot grid */
+    text_panel(1, 9, 29, 8);            /* info / substate / seed list */
+    text_panel(1, 25, 28, 3);           /* footer */
+    consoleDrawText(2, 0, "Arrange - %s", location_name[loc]);
+    consoleDrawText(2, 1, "Dew: %d   Day %d", save->dew, save->day);
+
+    /* Slot grid: 4 cols x 5 rows, 6-char cells (rows 3..7) */
+    for (cell = 0; cell < GRID_ROWS * GRID_COLS; cell++)
+    {
+        if (cell >= slots) break;
+        r = cell / GRID_COLS;
+        c = cell % GRID_COLS;
+        sp = save->plants[offset + cell];
+
+        if (sp != 0)
+        {
+            char code[4];
+            st = save->stages[offset + cell];
+            species_code(sp, code);
+            if (cell == arrange_cur && arrange_sub != ARRANGE_PLANT)
+                consoleDrawText(4 + c * 6, 3 + r, "[%s%d]", code, st);
+            else
+                consoleDrawText(4 + c * 6, 3 + r, " %s%d ", code, st);
+        }
+        else if (cell == arrange_cur && arrange_sub != ARRANGE_PLANT)
+        {
+            consoleDrawText(4 + c * 6, 3 + r, "[    ]");
+        }
+    }
+
+    /* Plant info panel (SPEC 1) */
+    sp = save->plants[offset + arrange_cur];
+    if (sp != 0)
+    {
+        st = save->stages[offset + arrange_cur];
+        consoleDrawText(2, 9, "Slot %d: %s", arrange_cur, species_name[sp]);
+        consoleDrawText(2, 10, "Stage: %s  Adj: +%d dew/day",
+                        stage_text[st], slot_adj_count(loc, arrange_cur));
+    }
+    else
+    {
+        consoleDrawText(2, 9, "Slot %d: empty", arrange_cur);
+    }
+
+    /* Substate panels */
+    if (arrange_sub == ARRANGE_SELECT)
+    {
+        consoleDrawText(2, 12, "Moving slot %d ...", arrange_src);
+        consoleDrawText(2, 13, "A: pick target   B: cancel");
+    }
+    else if (arrange_sub == ARRANGE_PLACE)
+    {
+        consoleDrawText(2, 12, "Swap slots %d and %d?", arrange_src, arrange_cur);
+        consoleDrawText(2, 13, "A: confirm   B: cancel");
+    }
+    else if (arrange_sub == ARRANGE_PLANT)
+    {
+        u8 k;
+        u8 idx;
+        u8 ss;
+
+        consoleDrawText(2, 12, "Plant seeds:");
+        nseeds = seed_count_in_stock();
+        if (nseeds == 0)
+        {
+            consoleDrawText(2, 13, "No seeds! Visit the Shop.");
+        }
+        else
+        {
+            for (k = 0; k < 4 && k < nseeds; k++)
+            {
+                char code[4];
+                idx = (u8)((arrange_seed_cur + k) % nseeds);
+                ss = nth_seed_in_stock(idx);
+                species_code(ss, code);
+                if (k == 0)
+                    consoleDrawText(2, 13 + k, "> %s x%d", code, save->seed_stock[ss]);
+                else
+                    consoleDrawText(4, 13 + k, "  %s x%d", code, save->seed_stock[ss]);
+            }
+        }
+    }
+
+    consoleDrawText(2, 26, "D: move   A: act   B: back");
+
+}
+
+static void arrange_update(void)
+{
+    u16 pads = padsDown(0);
+    u8 slots = location_slots[save->current_loc];
+    u8 offset = get_slot_offset(save->current_loc);
+    u8 nseeds;
+    u8 sp_a;
+    u8 st_a;
+    u8 sp;
+
+    if (arrange_cur >= slots) arrange_cur = slots - 1;
+
+    if (arrange_sub == ARRANGE_IDLE)
+    {
+        arrange_grid_nav(pads, slots);
+
+        if (pads & KEY_A)
+        {
+            if (save->plants[offset + arrange_cur] != 0)
+            {
+                arrange_src = arrange_cur;
+                arrange_sub = ARRANGE_SELECT;
+            }
+            else
+            {
+                arrange_sub = ARRANGE_PLANT;
+            }
+        }
+        else if (pads & KEY_B)
+        {
+            hub_exit_to_main();
+            return;
+        }
+    }
+    else if (arrange_sub == ARRANGE_SELECT)
+    {
+        arrange_grid_nav(pads, slots);
+
+        if (pads & KEY_A)
+        {
+            if (arrange_cur == arrange_src) arrange_sub = ARRANGE_IDLE;
+            else arrange_sub = ARRANGE_PLACE;
+        }
+        else if (pads & KEY_B)
+        {
+            arrange_sub = ARRANGE_IDLE;
+        }
+    }
+    else if (arrange_sub == ARRANGE_PLACE)
+    {
+        if (pads & KEY_A)
+        {
+            /* Swap plants between source and target slots */
+            sp_a = save->plants[offset + arrange_src];
+            st_a = save->stages[offset + arrange_src];
+            save->plants[offset + arrange_src] = save->plants[offset + arrange_cur];
+            save->stages[offset + arrange_src] = save->stages[offset + arrange_cur];
+            save->plants[offset + arrange_cur] = sp_a;
+            save->stages[offset + arrange_cur] = st_a;
+            arrange_sub = ARRANGE_IDLE;
+        }
+        else if (pads & KEY_B)
+        {
+            arrange_sub = ARRANGE_IDLE;
+        }
+    }
+    else /* ARRANGE_PLANT */
+    {
+        nseeds = seed_count_in_stock();
+
+        if (pads & KEY_UP && nseeds != 0)
+        {
+            arrange_seed_cur--;
+            if (arrange_seed_cur >= nseeds) arrange_seed_cur = (u8)(nseeds - 1);
+        }
+        if (pads & KEY_DOWN && nseeds != 0)
+        {
+            arrange_seed_cur++;
+            if (arrange_seed_cur >= nseeds) arrange_seed_cur = 0;
+        }
+        if (pads & KEY_A && nseeds != 0)
+        {
+            sp = nth_seed_in_stock(arrange_seed_cur);
+            save->plants[offset + arrange_cur] = sp;
+            save->stages[offset + arrange_cur] = 0;
+            save->seed_stock[sp]--;
+            discover_species(sp);
+            arrange_sub = ARRANGE_IDLE;
+        }
+        else if (pads & KEY_B)
+        {
+            arrange_sub = ARRANGE_IDLE;
+        }
+    }
+
+    arrange_render();
+}
+
+/*===============================================================================
+ * Water mode (SPEC 2)
+=================================================================================*/
+
+static void water_enter(void)
+{
+    water_sub = WATER_INIT;
+    water_timer = 0;
+    water_count = 0;
+    water_dew = 0;
+    water_seeds = 0;
+    hub_mode = HUB_MODE_WATER;
+}
+
+static void water_render(void)
+{
+    u8 loc = save->current_loc;
+    u8 nplants = loc_plant_count(loc);
+    u8 k;
+    u8 dr;
+
+    clear_oam();
+    text_overlay();
+    text_panel(1, 0, 23, 2);            /* header */
+    text_panel(3, 9, 26, 5);            /* prompt / result */
+    consoleDrawText(2, 0, "Water - %s", location_name[loc]);
+    consoleDrawText(2, 1, "Dew: %d   Day %d", save->dew, save->day);
+
+    if (water_sub == WATER_INIT)
+    {
+        if (get_bit(save->watered_today, loc))
+        {
+            consoleDrawText(4, 10, "Already watered today.");
+            consoleDrawText(4, 12, "A/B: back");
+        }
+        else
+        {
+            consoleDrawText(4, 10, "Water %s?", location_name[loc]);
+            consoleDrawText(4, 11, "%d plants: +1 dew each.", nplants);
+            consoleDrawText(4, 12, "A: water   B: cancel");
+        }
+    }
+    else if (water_sub == WATER_ANIM)
+    {
+        /* Plants + simple falling-droplet animation
+         * (no particle sprite art yet - see SPEC 2 visual elements) */
+        draw_loc_sprites(loc);
+        for (k = 0; k < 3; k++)
+        {
+            dr = (u8)(2 + ((water_timer / 4) + k) % 3);
+            consoleDrawText(10 + k * 5, dr, "|");
+        }
+        consoleDrawText(8, 9, "Watering...");
+    }
+    else /* WATER_RESULT */
+    {
+        consoleDrawText(4, 10, "Watered %d plants!", water_count);
+        consoleDrawText(4, 11, "+%d dew   +%d seeds", water_dew, water_seeds);
+        consoleDrawText(4, 12, "A: back");
+    }
+
+}
+
+static void water_update(void)
+{
+    u16 pads = padsDown(0);
+    u8 loc = save->current_loc;
+    u8 offset = get_slot_offset(loc);
+    u8 slots = location_slots[loc];
+    u8 nplants = loc_plant_count(loc);
+    u8 i;
+    u8 sp;
+
+    switch (water_sub)
+    {
+        case WATER_INIT:
+            if (get_bit(save->watered_today, loc))
+            {
+                if (pads & (KEY_A | KEY_B))
+                {
+                    hub_exit_to_main();
+                    return; /* back in hub_main_update; skip stale render */
+                }
+            }
+            else
+            {
+                if (pads & KEY_A)
+                {
+                    /* Do the watering: +1 dew per plant, +1 per same-species
+                     * adjacency pair; watered plants advance one stage;
+                     * plants reaching stage 3 (mature) yield 1 seed. */
+                    water_count = nplants;
+                    water_dew = (u8)(nplants + loc_adj_pairs(loc));
+                    water_seeds = 0;
+
+                    for (i = 0; i < slots; i++)
+                    {
+                        sp = save->plants[offset + i];
+                        if (sp == 0) continue;
+                        if (save->stages[offset + i] < 3)
+                        {
+                            save->stages[offset + i]++;
+                            if (save->stages[offset + i] == 3)
+                            {
+                                if (save->seed_stock[sp] < 99)
+                                    save->seed_stock[sp]++;
+                                water_seeds++;
+                            }
+                        }
+                    }
+
+                    save->dew += water_dew;
+                    save->total_dew += water_dew;
+                    set_bit(&save->watered_today, loc);
+                    water_timer = 45;
+                    water_sub = WATER_ANIM;
+                }
+                else if (pads & KEY_B)
+                {
+                    hub_exit_to_main();
+                    return; /* back in hub_main_update; skip stale render */
+                }
+            }
+            water_render();
+            break;
+
+        case WATER_ANIM:
+            water_timer--;
+            if (water_timer == 0) water_sub = WATER_RESULT;
+            water_render();
+            break;
+
+        case WATER_RESULT:
+            if (pads & KEY_A)
+            {
+                hub_exit_to_main();
+                return; /* back in hub_main_update; skip stale render */
+            }
+            water_render();
+            break;
+    }
+}
+
+/*===============================================================================
+ * Shop mode (SPEC 3)
+=================================================================================*/
+
+static void shop_enter(void)
+{
+    u8 i, j;
+    u8 tries;
+    u8 idx;
+
+    /* 5 random distinct items from the catalog pool */
+    for (i = 0; i < SHOP_STOCK; i++)
+    {
+        idx = 0;
+        for (tries = 0; tries < 64; tries++)
+        {
+            idx = rand_range(0, (u8)(SHOP_POOL_SIZE - 1));
+            for (j = 0; j < i; j++)
+            {
+                if (shop_items[j].type == shop_pool[idx].type &&
+                    shop_items[j].id == shop_pool[idx].id)
+                    break;
+            }
+            if (j >= i) break;
+        }
+        shop_items[i] = shop_pool[idx];
+    }
+    shop_cursor = 0;
+    shop_msg[0] = 0;
+    hub_mode = HUB_MODE_SHOP;
+}
+
+static void shop_action_buy(void)
+{
+    shop_item_t *item = &shop_items[shop_cursor];
+
+    if (item->stock == 0)
+    {
+        str_copy(shop_msg, "Sold out.");
+        return;
+    }
+    if (save->dew < item->price)
+    {
+        str_copy(shop_msg, "Not enough dew.");
+        return;
+    }
+
+    save->dew -= item->price;
+    item->stock--;
+
+    switch (item->type)
+    {
+        case ITEM_SEED:
+            if (save->seed_stock[item->id] < 99)
+                save->seed_stock[item->id]++;
+            break;
+        case ITEM_POT:
+            save->pots_owned++;
+            break;
+        case ITEM_SOIL:
+            save->soils_owned++;
+            break;
+        case ITEM_FERT:
+            save->fertilizer++;
+            break;
+        case ITEM_SCEN:
+            save->scenery_owned++;
+            break;
+    }
+    str_copy(shop_msg, "Purchased!");
+}
+
+static void shop_action_sell(void)
+{
+    shop_item_t *item = &shop_items[shop_cursor];
+    u8 half;
+
+    if (item->type != ITEM_SEED)
+    {
+        str_copy(shop_msg, "Seeds only.");
+        return;
+    }
+    if (save->seed_stock[item->id] == 0)
+    {
+        str_copy(shop_msg, "No seeds to sell.");
+        return;
+    }
+
+    /* Sell one duplicate seed at half price (rounded up) */
+    half = (u8)((item->price + 1) / 2);
+    save->seed_stock[item->id]--;
+    save->dew += half;
+    save->total_dew += half;
+    str_copy(shop_msg, "Sold for 1+ dew.");
+}
+
+static void shop_render(void)
+{
+    u8 i;
+    u8 it;
+
+    /* Merchant stand-in: succulent sprite on the left
+     * (no merchant NPC art yet - see SPEC 3) */
+    clear_oam();
+    succ_gfx_load();
+    oamSet(0, 16, 88, 3, 0, 0, plant_gfx_offset(0, 0), 0);
+    oamSetEx(0, OBJ_SMALL, OBJ_SHOW);
+    for (i = 1; i < 8; i++)
+    {
+        oamSet(i, 255, 255, 0, 0, 0, 0, 0);
+        oamSetEx(i, OBJ_SMALL, OBJ_HIDE);
+    }
+
+    text_overlay();
+    text_panel(1, 0, 9, 2);             /* header */
+    text_panel(1, 3, 15, 4);            /* merchant lines */
+    text_panel(16, 2, 16, 7);           /* item list */
+    text_panel(1, 9, 30, 2);            /* item detail */
+    text_panel(1, 23, 26, 5);           /* message + footer */
+    consoleDrawText(2, 0, "Shop");
+    consoleDrawText(2, 1, "Dew: %d", save->dew);
+
+    /* Keep the merchant's lines short so they stay left of the item list
+     * (which starts at column 18). */
+    consoleDrawText(2, 4, "> Hey there!");
+    consoleDrawText(2, 5, "> Fresh stock.");
+    consoleDrawText(2, 6, "> X sells seed.");
+
+    /* Item list (right side): cursor at col 16, labels at col 18. Short
+     * equipment names keep the labels inside the 32-column screen. */
+    for (i = 0; i < SHOP_STOCK; i++)
+    {
+        it = shop_items[i].type;
+        if (i == shop_cursor) consoleDrawText(16, 3 + i, ">");
+
+        if (shop_items[i].stock == 0)
+        {
+            consoleDrawText(18, 3 + i, "(sold out)");
+        }
+        else if (it == ITEM_SEED)
+        {
+            char code[4];
+            species_code(shop_items[i].id, code);
+            consoleDrawText(18, 3 + i, "%s seed %dd", code, shop_items[i].price);
+        }
+        else
+        {
+            consoleDrawText(18, 3 + i, "%s %dd",
+                            equip_short[it - ITEM_POT], shop_items[i].price);
+        }
+    }
+
+    /* Details panel for the selected item */
+    it = shop_items[shop_cursor].type;
+    if (it == ITEM_SEED)
+    {
+        consoleDrawText(2, 9, "Grows into %s.", species_name[shop_items[shop_cursor].id]);
+    }
+    else
+    {
+        consoleDrawText(2, 9, equip_desc[it - ITEM_POT]);
+    }
+
+    if (shop_msg[0] != 0) consoleDrawText(2, 24, shop_msg);
+    consoleDrawText(2, 26, "D:pick A:buy X:sell");
+    consoleDrawText(2, 27, "B:leave");
+
+}
+
+static void shop_update(void)
+{
+    u16 pads = padsDown(0);
+
+    if (pads & KEY_UP)
+    {
+        shop_cursor--;
+        if (shop_cursor >= SHOP_STOCK) shop_cursor = SHOP_STOCK - 1;
+        shop_msg[0] = 0;
+    }
+    if (pads & KEY_DOWN)
+    {
+        shop_cursor++;
+        if (shop_cursor >= SHOP_STOCK) shop_cursor = 0;
+        shop_msg[0] = 0;
+    }
+
+    if (pads & KEY_B)
+    {
+        hub_exit_to_main();
+        return;
+    }
+    if (pads & KEY_A)
+    {
+        shop_action_buy();
+    }
+    else if (pads & KEY_X)
+    {
+        shop_action_sell();
+    }
+
+    shop_render();
+}
+
+/*===============================================================================
+ * Encyclopedia (SPEC 4)
+=================================================================================*/
+
+static void enc_enter(void)
+{
+    enc_sub = 0;
+    enc_page = 0;
+    enc_cursor = 0;
+    hub_mode = HUB_MODE_ENC;
+}
+
+static void enc_render(void)
+{
+    u8 i;
+    u8 sp;
+    u8 dc;
+    u8 sc;
+
+    clear_oam();
+    text_overlay();
+    text_panel(1, 0, 28, 2);            /* header */
+    consoleDrawText(2, 0, "Encyclopedia");
+    dc = discovered_count();
+    sc = sets_complete();
+    consoleDrawText(2, 1, "Found: %d/40   Sets: %d/8", dc, sc);
+
+    if (enc_sub == 0)
+    {
+        /* Species list: 8 per page, 5 pages */
+        text_panel(1, 2, 26, 10);       /* species list */
+        for (i = 0; i < ENC_PER_PAGE; i++)
+        {
+            sp = (u8)(enc_page * ENC_PER_PAGE + i);
+            if (is_discovered(sp))
+            {
+                consoleDrawText(i == enc_cursor ? 2 : 4, 3 + i,
+                                "%s (Set %d)", species_name[sp], sp / SET_SIZE + 1);
+            }
+            else
+            {
+                consoleDrawText(i == enc_cursor ? 2 : 4, 3 + i,
+                                "??? (Set %d)", sp / SET_SIZE + 1);
+            }
+        }
+        text_panel(1, 25, 20, 3);       /* footer */
+        consoleDrawText(2, 26, "L/R:page  D:move");
+        consoleDrawText(2, 27, "A:info  B:back");
+    }
+    else
+    {
+        sp = (u8)(enc_page * ENC_PER_PAGE + enc_cursor);
+        text_panel(3, 3, 26, 11);       /* detail */
+        if (is_discovered(sp))
+        {
+            consoleDrawText(4, 4, species_name[sp]);
+            consoleDrawText(4, 5, "Set %d   Growth: 4 days", sp / SET_SIZE + 1);
+            consoleDrawText(4, 7, species_desc[sp]);
+            /* Illustration: succulent_01 is the only sprite asset so far
+             * (SPEC 6 - per-species art pending) */
+            succ_gfx_load();
+            oamSet(0, 120, 128, 3, 0, 0, plant_gfx_offset(0, 0), 0);
+            oamSetEx(0, OBJ_SMALL, OBJ_SHOW);
+            consoleDrawText(11, 12, "Illustration");
+        }
+        else
+        {
+            /* Silhouette placeholder for undiscovered species (no gray
+             * outline art yet) */
+            consoleDrawText(4, 4, "???");
+            consoleDrawText(4, 5, "Set %d   Undiscovered", sp / SET_SIZE + 1);
+            consoleDrawText(4, 7, "Plant this species to");
+            consoleDrawText(4, 8, "learn about it.");
+        }
+        text_panel(1, 25, 20, 3);       /* footer */
+        consoleDrawText(2, 26, "A/B: back");
+    }
+
+}
+
+static void enc_update(void)
+{
+    u16 pads = padsDown(0);
+
+    if (enc_sub == 0)
+    {
+        if (pads & KEY_UP)
+        {
+            enc_cursor--;
+            if (enc_cursor >= ENC_PER_PAGE) enc_cursor = ENC_PER_PAGE - 1;
+        }
+        if (pads & KEY_DOWN)
+        {
+            enc_cursor++;
+            if (enc_cursor >= ENC_PER_PAGE) enc_cursor = 0;
+        }
+        if (pads & (KEY_LEFT | KEY_L))
+        {
+            enc_page--;
+            if (enc_page >= ENC_PAGES) enc_page = ENC_PAGES - 1;
+        }
+        if (pads & (KEY_RIGHT | KEY_R))
+        {
+            enc_page++;
+            if (enc_page >= ENC_PAGES) enc_page = 0;
+        }
+        if (pads & KEY_A)
+        {
+            enc_sub = 1;
+        }
+        else if (pads & KEY_B)
+        {
+            hub_exit_to_main();
+            return;
+        }
+    }
+    else
+    {
+        if (pads & (KEY_A | KEY_B))
+        {
+            enc_sub = 0;
+        }
+    }
+
+    enc_render();
+}
+
+/*===============================================================================
+ * Forest minigame
+=================================================================================*/
+
+static void forest_enter(void)
+{
+    forest_tree_count = rand_range(4, 8);
+    forest_substate = 0;
+    game_state = STATE_FOREST;
+}
+
+static void forest_update(void)
+{
+    u16 pads = padsDown(0);
+    u8 i;
+
+    switch (forest_substate)
+    {
+        case 0: /* Render initial forest state */
+        {
+            clear_oam();
+            succ_gfx_load();
+
+            /* Spawn trees */
+            for (i = 0; i < 8; i++)
+            {
+                if (i < forest_tree_count) {
+                    forest_trees[i] = rand_range(0, 3);
+                    forest_health[i] = 3;
+                    forest_alive[i] = 1;
+                } else {
+                    forest_alive[i] = 0;
+                }
+            }
+
+            for (i = 0; i < forest_tree_count; i++)
+            {
+                oamSet(i, forest_tree_x[i], forest_tree_y[i], 3, 0, 0, plant_gfx_offset(0, 0), 0);
+                oamSetEx(i, OBJ_SMALL, OBJ_SHOW);
+            }
+            for (i = forest_tree_count; i < 8; i++)
+            {
+                oamSet(i, 255, 255, 0, 0, 0, 0, 0);
+                oamSetEx(i, OBJ_SMALL, OBJ_HIDE);
+            }
+
+            /* Console overlay */
+            text_overlay();
+            text_panel(3, 0, 19, 2);
+            text_panel(3, 21, 10, 2);
+            consoleDrawText(4, 0, "Forest Management");
+            consoleDrawText(4, 1, "Press A to chop!");
+            consoleDrawText(4, 22, "B = Flee");
+
+
+            forest_substate = 1;
+            break;
+        }
+
+        case 1: /* Process input */
+        {
+            /* B: flee back to hub */
+            if (pads & KEY_B)
+            {
+                clear_oam();
+                hub_dirty = 1;
+                hub_mode = HUB_MODE_MAIN;
+                game_state = STATE_HUB;
+                return;
+            }
+
+            /* A: chop closest alive tree */
+            if (pads & KEY_A)
+            {
+                s16 closest_dist = 9999;
+                s16 dx;
+                s16 dy;
+                s16 dist;
+
+                forest_target = -1;
+
+                for (i = 0; i < forest_tree_count; i++)
+                {
+                    if (!forest_alive[i]) continue;
+                    dx = (s16)(forest_tree_x[i] + 8 - 128);
+                    dy = (s16)(forest_tree_y[i] + 8 - 112);
+                    dist = dx * dx + dy * dy;
+                    if (dist < closest_dist) {
+                        closest_dist = dist;
+                        forest_target = (s8)i;
+                    }
+                }
+
+                if (forest_target >= 0 && forest_alive[forest_target])
+                {
+                    u8 all_down;
+
+                    forest_health[forest_target]--;
+
+                    if (forest_health[forest_target] <= 0)
+                    {
+                        forest_alive[forest_target] = 0;
+
+                        /* Check if all trees down */
+                        all_down = 1;
+                        for (i = 0; i < forest_tree_count; i++)
+                        {
+                            if (forest_alive[i]) { all_down = 0; break; }
+                        }
+
+                        if (!all_down)
+                        {
+                            oamSet(forest_target, 255, 255, 0, 0, 0, 0, 0);
+                            oamSetEx(forest_target, OBJ_SMALL, OBJ_HIDE);
+                        }
+                        else
+                        {
+                            /* ALL TREES DOWN: award dew and enter the
+                             * transition state (Bug 6 fix - v0.4 set
+                             * forest_substate=2 which had no case and
+                             * fell through to the hub reset). */
+                            save->dew += forest_tree_count;
+                            save->total_dew += forest_tree_count;
+                            clear_oam(); /* hide the last chopped tree */
+                            transition_dew = forest_tree_count;
+                            transition_type = TRANS_CLEARCUT;
+                            transition_timer = 120;
+                            transition_dest = STATE_HUB;
+                            game_state = STATE_TRANSITION;
+                            return;
+                        }
+                    }
+                }
+            }
+            break;
+        }
+
+        default:
+            break;
+    }
+}
+
+/*===============================================================================
+ * Transition (Bug 6: STATE_TRANSITION is now actually entered/used)
+=================================================================================*/
+
+static void transition_update(void)
+{
+    if (transition_type == TRANS_CLEARCUT)
+    {
+        /* Keep the (windowsill) background; show the reward screen */
+        text_overlay();
+        text_panel(3, 9, 20, 7);
+        consoleDrawText(6, 10, "CLEAR CUT!!");
+        consoleDrawText(4, 12, "Earned %d dew!", transition_dew);
+        consoleDrawText(6, 14, "...");
+    }
+
+    transition_timer--;
+    if (transition_timer <= 0)
+    {
+        if (transition_dest == STATE_HUB)
+        {
+            hub_mode = HUB_MODE_MAIN;
+            hub_dirty = 1;
+        }
+        game_state = transition_dest;
+    }
+
+}
+
+/*===============================================================================
+ * Sleep / Day Advance
+=================================================================================*/
+
+static void sleep_enter(void)
+{
+    sleep_substate = 0;
+    sleep_timer = 0;
+    game_state = STATE_SLEEP;
+}
+
+static void sleep_update(void)
+{
+    u16 pads = padsDown(0);
+    u8 loc;
+
+    switch (sleep_substate)
+    {
+        case 0: /* Show "Goodnight..." text */
+        {
+            clear_oam();
+
+            /* Text is drawn into RAM; the NMI handler DMAs the map at the
+             * next vblank. Drop the art layer on BG2 right after drawing. */
+            text_overlay();
+            consoleDrawText(5, 10, "Goodnight...");
+            clear_bg();      /* BG2 off; BG1 text stays */
+
+            sleep_timer++;
+            if (sleep_timer >= 90) {
+                sleep_substate = 1;
+            }
+            break;
+        }
+
+        case 1: /* Advance day, save */
+        {
+            save->day++;
+            save->watered_today = 0;
+            save->visited_today = 0;
+
+            for (loc = 0; loc < NUM_LOCATIONS; loc++)
+            {
+                if (!is_loc_unlocked(loc) &&
+                    save->day >= location_unlock_day[loc])
+                {
+                    unlock_location(loc);
+                }
+            }
+
+            save_game(save_slot);
+
+            if (music_playing)
+            {
+                spcStop();
+                music_playing = 0;
+            }
+
+            sleep_substate = 2;
+            break;
+        }
+
+        case 2: /* Wait for A or START, return to title.
+                   Bug 5 fix: v0.4 accepted ANY button (pads != 0), e.g. a
+                   stray D-pad tap instantly skipped the morning screen. */
+        {
+            text_overlay();
+            consoleDrawText(6, 8, "Day %d", save->day);
+            consoleDrawText(4, 10, "A or START: wake up");
+
+            if (pads & (KEY_A | KEY_START))
+            {
+                game_state = STATE_TITLE;
+                title_enter();
+            }
+            break;
+        }
+    }
+}
+
+/*===============================================================================
+ * Main game loop - non-blocking state machine
+=================================================================================*/
+
+int main(void)
+{
+    /* Console init: clears VRAM, inits OAM, hooks consoleVblank NMI and
+     * enables it. The PPU is still force-blanked after reset. */
+    consoleInit();
+
+    /* Boot the SPC driver before the main loop. Important ordering:
+     * spcBoot() clears NMITIMEN (disabling NMI), so it must run before
+     * video_init()/setMode(), which re-enables NMI + auto-joypad.
+     * Calling spcBoot() again later would hang WaitForVBlank(). */
+    spcBoot();
+    spcSetBank(&SOUNDBANK__);
+    spcLoad(MOD_POCKET_BOTANICA_RELAXED);
+
+    /* Bind the console font/tilemap to our VRAM layout, then upload the
+     * font. Screen is force-blanked, so the DMA is not dropped.
+     * txt_vram_bg is deliberately pointed at a scratch tilemap: the NMI
+     * handler must not touch the visible text map (see text_commit()). */
+    consoleSetTextGfxPtr(VRAM_FONT_TILES);
+    consoleSetTextMapPtr(VRAM_TEXT_SCRATCH);
+    consoleSetTextOffset(0);
+    consoleInitDefaultText(0);      /* also forces the screen blank */
+
+    /* Text palette + panel tiles (v0.6 text readability). The box tiles sit
+     * in the gap right after the font block, so they must follow
+     * consoleInitDefaultText()'s font DMA. The screen is still
+     * force-blanked here. */
+    dmaCopyCGram((u8 *)text_pal_ext, 0, sizeof(text_pal_ext));
+    dmaCopyVram((u8 *)box_tile_gfx, VRAM_BOX_TILES, sizeof(box_tile_gfx));
+    dmaCopyCGram((u8 *)panel_pal, 64, sizeof(panel_pal));
+
+    /* Set BG mode and hardware pointers; this re-enables NMI (spcBoot
+     * disabled it). The screen stays force-blanked. */
+    video_init();
+
+    /* One-time sprite upload (oamInitGfxSet waits for vblank internally) */
+    succ_gfx_load();
+
+    clear_oam();
+    setScreenOn();                  /* first vblank with NMI, then display */
+
+    /* Start with title screen */
+    title_enter();
+
+    while (1)
+    {
+        WaitForVBlank();
+        text_commit();              /* push last frame's map during vblank */
+        spcProcess();
+
+        /* Music management: hub/forest play the theme; sleep and
+         * transitions are silent; the title manages its own music.
+         * The driver/module are already loaded, so never call spcBoot()
+         * here - it disables NMI and would freeze the main loop. */
+        if ((game_state == STATE_HUB || game_state == STATE_FOREST) &&
+            !music_playing)
+        {
+            spcPlay(0);
+            spcSetModuleVolume(100);
+            music_playing = 1;
+        }
+        else if ((game_state == STATE_SLEEP || game_state == STATE_TRANSITION) &&
+                 music_playing)
+        {
+            spcStop();
+            music_playing = 0;
+        }
+
+        switch (game_state)
+        {
+            case STATE_TITLE:
+                title_update();
+                break;
+
+            case STATE_HUB:
+                hub_update();
+                break;
+
+            case STATE_FOREST:
+                forest_update();
+                break;
+
+            case STATE_SLEEP:
+                sleep_update();
+                break;
+
+            case STATE_TRANSITION:
+                transition_update();
+                break;
+
+            default:
+                game_state = STATE_HUB;
+                hub_dirty = 1;
+                break;
+        }
+    }
+
+    return 0;
+}

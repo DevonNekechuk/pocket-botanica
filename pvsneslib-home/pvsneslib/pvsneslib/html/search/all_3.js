@@ -1,0 +1,28 @@
+var searchData=
+[
+  ['cgram_5fpalette_0',['CGRAM_PALETTE',['../video_8h.html#afe3cc8b2ea5f41a791be1b3a3cf04cb2',1,'video.h']]],
+  ['cm_5fdircolor_1',['CM_DIRCOLOR',['../video_8h.html#afbe2b768602914630a49573d20359eb1',1,'video.h']]],
+  ['console_2eh_2',['console.h',['../console_8h.html',1,'']]],
+  ['consolecopysram_3',['consoleCopySram',['../console_8h.html#ac3c55f6e16ff70d19c046404b9aa8a9b',1,'console.h']]],
+  ['consolecopysramwithoffset_4',['consoleCopySramWithOffset',['../console_8h.html#a46f2e0184bbdeaad57a7fc2f9bb8c0c6',1,'console.h']]],
+  ['consoledrawtext_5',['consoleDrawText',['../textfont_8h.html#a7e52d15b5a1befa42f5758de19dfb70c',1,'textfont.h']]],
+  ['consoledrawtextmap_6',['consoleDrawTextMap',['../textfont_8h.html#ab062e25ee448ec8a56aa73107c33491f',1,'textfont.h']]],
+  ['consoledrawtextmapcenter_7',['consoleDrawTextMapCenter',['../textfont_8h.html#a514ade13c61cd2f237bd100d78d5e11d',1,'textfont.h']]],
+  ['consoleinit_8',['consoleInit',['../console_8h.html#aa4254c9de45f6aa2de26e8ea70dd96e1',1,'console.h']]],
+  ['consoleinitdefaulttext_9',['consoleInitDefaultText',['../textfont_8h.html#a71222d27987b5e71863ab7da2355a3a3',1,'textfont.h']]],
+  ['consoleinittext_10',['consoleInitText',['../textfont_8h.html#a5413265662e30a0ded3fee6d3c4781f9',1,'textfont.h']]],
+  ['consoleloadsram_11',['consoleLoadSram',['../console_8h.html#abe1fabedc24a3adef79f32e02c3bc2d5',1,'console.h']]],
+  ['consoleloadsramwithoffset_12',['consoleLoadSramWithOffset',['../console_8h.html#ae0dffef580d764d61fe92d2bbb937f1e',1,'console.h']]],
+  ['consolemesenbreakpoint_13',['consoleMesenBreakpoint',['../console_8h.html#aed31ad362f383e6b8acdc2fde42160fd',1,'console.h']]],
+  ['consolenocashmessage_14',['consoleNocashMessage',['../console_8h.html#a3a226cebe7d59aac755e03e1061ff727',1,'console.h']]],
+  ['consoleregionisok_15',['consoleRegionIsOK',['../console_8h.html#a14e4c8469b2423b8512dad9592deaa8f',1,'console.h']]],
+  ['consolesettextgfxptr_16',['consoleSetTextGfxPtr',['../textfont_8h.html#ac20c878b2f8db5769a693492a98e42b9',1,'textfont.h']]],
+  ['consolesettextmapptr_17',['consoleSetTextMapPtr',['../textfont_8h.html#a1f34612cbdbace53fc3804a46b6d24a4',1,'textfont.h']]],
+  ['consolesettextoffset_18',['consoleSetTextOffset',['../textfont_8h.html#a37db69241c89a67e061c00f698c4e669',1,'textfont.h']]],
+  ['consolesettextpal_19',['consoleSetTextPal',['../textfont_8h.html#ab47daf211d07482c1b99d8f9bd06ad77',1,'textfont.h']]],
+  ['consolesetvwtextblktile_20',['consoleSetvwTextBlkTile',['../textfont_8h.html#a9409e8c504b0a536a7433e2414eedfc5',1,'textfont.h']]],
+  ['consolesetvwtextmapattr_21',['consoleSetvwTextMapAttr',['../textfont_8h.html#a9f16faf396a11b992c272a3371647162',1,'textfont.h']]],
+  ['consoleupdate_22',['consoleUpdate',['../textfont_8h.html#a702d3ea82e9344f6021b7a11a128ea9b',1,'textfont.h']]],
+  ['consolevwtextupdate_23',['consolevwTextUpdate',['../textfont_8h.html#aae334cdc29976330a33657e9775a31b2',1,'textfont.h']]],
+  ['count_24',['count',['../structt__objs.html#a731b129eb56574ea1f24a5ee8a7d54aa',1,'t_objs']]]
+];
