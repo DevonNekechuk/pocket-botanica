@@ -27,10 +27,21 @@ A running list of open issues, to-dos, and per-build observations.
 | #2 | cosmetic | render | open | Font shading fringe: the font uses color indices 4/5/6/9/10 for anti-alias/shading, but those palette words are `0x0000` → they render as opaque **black** fringe around glyphs (pre-existing). Give those words a dim ink color, or drop the shading indices. |
 | #3 | major | art | open | Production art: office/patio/basement/greenhouse backgrounds are still single-color placeholders. Title + windowsill shipped real art in build 009; the rest follows the same BG pipeline (see `IMPLEMENTATION_SPEC.md`). |
 | #5 | minor | build | open | Pre-existing compiler pointer-qualifier warnings (~lines 1141, 1343–1362 in `src/main.c`) are ignored. Clean up when convenient. |
+| #6 | minor | art | open | Art vibrancy/hue refinement backlog: current pass is frozen (post-009, un-archived). Wall hue cast still cooler than the v0.5 reference; the on-screen R/B mirror of pipeline PNGs is unresolved; remaining locations still placeholders (#3). Full experiment log, knobs and open items in `tools/art/PROGRESS.md`. |
 
 ---
 
 ## Build Log
+
+### Post-009 — un-archived (art vibrancy pass, frozen)
+
+- Tree ROM `game/pocketbotanica.sfc` md5 `d504a4d030577e89a55b8da6a49536e2`,
+  successor of 009. **Not archived**: the next formal build (010) will carry
+  the gameplay work; artwork refinement resumes later (open issue #6).
+- Title + windowsill art re-quantized through `tools/art/prepare_art.py`
+  with source saturation 1.35 and a post-quantize palette HSV stretch
+  (1.25/1.25); Floyd-Steinberg dither prototyped and rejected (see
+  `tools/art/PROGRESS.md` for the full experiment log E1-E9).
 
 ### Build 009 — v0.8 (current)
 

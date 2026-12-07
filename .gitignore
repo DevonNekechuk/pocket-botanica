@@ -45,4 +45,6 @@ musiclab/soundbank.bnk
 
 # ---- OS / editor noise ----
 .DS_Store
+__pycache__/
+*.pyc
 *.swp
