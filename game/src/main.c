@@ -55,8 +55,11 @@ extern char SOUNDBANK__;
  * because the PPU ignores VRAM writes during active display.
  *
  *   0x0800-0x0A00  sprite tiles (OBJ name base 0; OAM tile number 128)
- *   0x1000-0x39B0  title background tiles
- *   0x4000-0x45C0  location (hub) background tiles
+ *   0x1000-0x4FFF  title background tiles AND location (hub) background
+ *                  tiles, time-shared. The title is shown once at boot and
+ *                  never re-entered, and both screens re-upload tiles+map+
+ *                  palette on every entry, so the hub art may overwrite the
+ *                  title region (and vice-versa) without conflict.
  *   0x5000-0x5600  console font tiles (96 glyphs, chars 0x20-0x7F)
  *   0x5600-0x5690  panel box tiles, chars 96..104 (see text_panel)
  *   0x5800-0x5C00  console text tilemap (what BG1 displays)
@@ -65,7 +68,7 @@ extern char SOUNDBANK__;
  ===============================================================================*/
 #define VRAM_SPRITE_TILES  0x0800
 #define VRAM_TITLE_TILES   0x1000
-#define VRAM_ART_TILES     0x4000
+#define VRAM_ART_TILES     0x1000   /* time-shared with the title region (see above) */
 #define VRAM_FONT_TILES    0x5000
 #define VRAM_BOX_TILES     0x5600   /* 9 panel tiles, chars 96..104         */
 #define VRAM_TEXT_MAP      0x5800
@@ -742,7 +745,8 @@ static void load_background(const void *tile_data, const void *pal_data,
                             u16 pal_size, u16 map_size)
 {
     /* Art on BG2 (mode 1: 16-color), palette group 1 (CGRAM 16-31),
-     * tiles 0x4000, map 0x6800. BG1 is the text layer.
+     * tiles 0x1000 (time-shared with the title region), map 0x6800.
+     * BG1 is the text layer.
      * The PPU ignores VRAM writes during active display, so the whole
      * upload runs with the screen force-blanked; setScreenOn() restores it
      * at the next vblank. */
@@ -803,7 +807,8 @@ static void clear_bg(void)
 /* One-time video setup.
  *  - hardware BG mode 1 (BG1/BG2 16-color, BG3 4-color, no BG4)
  *  - BG1 = text layer: font tiles 0x5000, text map 0x5800, palette group 0
- *  - BG2 = art layer:  tiles 0x4000 / 0x1000, map 0x6800, palette group 1
+ *  - BG2 = art layer:  tiles 0x1000 (title region, time-shared), map 0x6800,
+ *    palette group 1
  *  - OBJ sprites on (setMode enables it in TM); sprite tiles 0x0800,
  *    sprite palette = OBJ group 0 (CGRAM 128-143)
  *  - BG3 disabled; BG1 + BG2 + OBJ remain enabled in REG_TM
@@ -1172,8 +1177,9 @@ static void title_update(void)
             }
 
             /* Title art on BG2, palette group 1 (CGRAM 16-31),
-             * tiles 0x1000 (0x1000..0x39B0, 21344 B), map 0x6800, palette
-             * nibble patched to 1. BG1 remains the text layer.
+             * tiles 0x1000 (shared with the hub art region; the title is
+             * boot-only), map 0x6800, palette nibble patched to 1.
+             * BG1 remains the text layer.
              * VRAM writes are ignored during active display, so force-blank
              * while uploading. */
             setScreenOff();
@@ -2389,7 +2395,7 @@ int main(void)
      * Calling spcBoot() again later would hang WaitForVBlank(). */
     spcBoot();
     spcSetBank(&SOUNDBANK__);
-    spcLoad(MOD_POCKET_BOTANICA_RELAXED);
+    spcLoad(MOD_POCKET_BOTANICA_DAWN_FLUTE);   /* "First Light" flute + sine bed */
 
     /* Bind the console font/tilemap to our VRAM layout, then upload the
      * font. Screen is force-blanked, so the DMA is not dropped.

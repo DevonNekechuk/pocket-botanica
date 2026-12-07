@@ -1,9 +1,20 @@
 .include "hdr.asm"
 
-.section ".rodata1" superfree
+; The art data is split into one section per asset: wla sections cannot span
+; ROM banks, and the title (26.5 KB) + windowsill (25 KB) pictures together
+; exceed one 32 KB bank. Separate named sections let wlalink place each in
+; its own bank (see the "No room for section .rodata1" linker error that
+; motivated this split). Each section is closed with .ends before the next
+; .section opens.
 
+.section ".rodata_ws" superfree
 .include "res/windowsill_data.as"
-.include "res/title_bg_data.as"
-.include "res/succulent_01_data.as"
+.ends
 
+.section ".rodata_title" superfree
+.include "res/title_bg_data.as"
+.ends
+
+.section ".rodata_misc" superfree
+.include "res/succulent_01_data.as"
 .ends

@@ -13,6 +13,7 @@ game/*.szsnes/
 game/soundbank.obj
 game/soundbank.bnk
 
+
 # ---- vendored toolchain ----
 # /pvsneslib/ is an upstream git clone (nested repo); we do not track it. The
 # patched gfx converter is vendored separately at /tools/gfx4snes (tracked).
@@ -20,6 +21,27 @@ game/soundbank.bnk
 # pvsneslib-home/ is the active toolchain; skip its examples/template.
 pvsneslib-home/pvsneslib/snes-examples/
 pvsneslib-home/pvsneslib/vscode-template/
+# SNES-extracted audio rips (Square Enix / Nintendo material): kept locally as
+# sample sources for tools/music/, never tracked.
+/samples/
+
+# ---- source artwork (user-supplied hi-res originals; converted copies live
+# in game/res/) ----
+/artwork_source/
+
+# ---- build intermediates (musiclab) ----
+musiclab/*.obj
+musiclab/*.ps
+musiclab/src/*.obj
+musiclab/src/*.ps
+musiclab/src/main.asm
+musiclab/hdr.obj
+musiclab/*.sym
+musiclab/*.symfull
+musiclab/*.sfc
+musiclab/*.szsnes/
+musiclab/soundbank.obj
+musiclab/soundbank.bnk
 
 # ---- OS / editor noise ----
 .DS_Store

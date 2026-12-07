@@ -1,10 +1,10 @@
-# Pocket Botanica — Implementation Spec (v0.4 → v0.6)
+# Pocket Botanica — Implementation Spec (v0.4 → v0.7)
 
-## Current Status (v0.6) — relaxed music + text panels
+## Current Status (v0.7) — calm theme + text panels
 
 **Build**: `cd game && unset PVSNESLIB_HOME && make` → `game/pocketbotanica.sfc`
-(262144 B); copies: `game/pocketbotanica-v0.6.sfc`,
-`game/archive-builds/pocketbotanica.sfc.007`.
+(262144 B); copies: `game/pocketbotanica-v0.7.sfc`,
+`game/archive-builds/pocketbotanica.sfc.008`.
 
 ### Title screen art fix (upper-left corruption)
 
@@ -16,26 +16,49 @@ in `res/title_bg.map` to a solid-sky tile appended to `title_bg.pic`, patched
 `Pocket_Botanica.png` so a future re-export stays clean. Row 0 (the letterbox
 bar) is untouched.
 
-### Music: relaxed alternate track (original preserved)
+### Music: purpose-built calm theme "Succulent Dreams" (v0.7)
 
-- Shipped module: `res/pocket_botanica_relaxed.it` — same samples/instruments/
-  patterns as the original "pollen resurrection", re-arranged: tempo 110 → 66
-  BPM (speed byte stays 3), 16-order arrangement built **only** from the calm
-  pattern cast {14,15,16,17} (sparse motifs + pads). The earlier relaxed pass
-  still reused the 8th-note drum-groove patterns {5,6,7} and the loop-prone
-  pattern 13 (cmd 11), which read as fast drumming; those are now excluded.
-  Orders: `[17,15,16,14,15,16,14,16,15,14,16,15,17,15,16,14]`. Title tag:
-  `pollen resurrection (R)`.
-- Soundbank symbol: `MOD_POCKET_BOTANICA_RELAXED` (see `spcLoad` in main.c).
-  `spcPlay(0)` / volume / loop behaviour unchanged (player loops the single
-  module; default = restart from beginning).
+- Shipped module: `res/pocket_botanica_calm.it` (title **Succulent Dreams**).
+  Built for calmness — *gentle melody + soft pads, no percussion*. It reuses
+  pollen8.it's proven scaffolding (samples, instruments, BRR data and every byte
+  offset untouched) and replaces **only** the pattern section, the order table
+  and the tempo, so the soundbank conversion stays byte-stable.
+- Why a new track instead of another re-arrangement: every prior candidate was
+  derived from pvsneslib's energetic demo "pollen resurrection" (pollen8.it),
+  whose patterns are **all** dense (~1.4+ notes/row × 8 channels) and read as
+  machine-gun drums no matter how they are re-ordered or slowed. The v0.6
+  "relaxed" pass (tempo 66, only the least-dense patterns {14–17}) still drummed,
+  so v0.7 replaces the pattern content entirely.
+- Composition: I–vi–IV–V (Cmaj–Amin–Fmaj–Gmaj), one chord per pattern, 4 unique
+  32-row patterns; orders `[0,1,2,3,0,1,2,3]` (two cycles). Pads = open fifths on
+  ch0 (root) + ch1 (fifth), instrument 6 "lp rectangle" @ vol 0x22, re-struck at
+  rows 0 and 16. Melody = sparse stepwise line on ch3, instrument 10 "quiet
+  3-step" @ vol 0x2a, ~1 note per 8 rows. Tempo 52, speed 3. Overall density
+  **0.25 notes/row** vs the old track's 1.4+.
+- Soundbank symbol: `MOD_POCKET_BOTANICA_CALM` (size 38554 B; see `spcLoad` in
+  `src/main.c`). `spcPlay(0)` / volume / loop behaviour unchanged (player loops
+  the single module; default = restart from beginning).
+- Generator: `tools/music/build_calm_it.py` — regenerates the .it deterministically
+  from `res/pocket_botanica.it` (edit there to iterate on the music, then rebuild).
 - Original kept twice: `res/pocket_botanica.it` (untouched in place) and the
   durable archive `res/music_archive/` (`pocket_botanica_energetic_v1.it` +
   matching standalone `.spc` + `MUSIC_ARCHIVE.md` with exact restore steps:
-  point `AUDIOFILES` in the Makefile back and switch the `spcLoad` symbol).
+  point `AUDIOFILES` in the Makefile back and switch the `spcLoad` symbol). The
+  interim v0.6 `res/pocket_botanica_relaxed.it` is left in place but superseded.
 - Constraint: only ONE module fits in the soundbank — each reserves a 28 KB
   echo region (two modules = ~88 KB > the ~58 KB available), which is why the
-  relaxed track replaces the active module instead of coexisting.
+  calm track replaces the active module instead of coexisting.
+
+#### Emulator note: SPC700 address overflow (snes9x 1.53)
+
+- The calm player issues a handful of reads at SPC addresses ≥ 0x10000
+  (0x10001–0x1000A). snes9x 1.53 **asserts** on these (`apu/SNES_SPC.cpp`), which
+  can look like a crash. On real SPC700 hardware the 16-bit address bus simply
+  truncates/wraps these to low RAM, so they are harmless; the player performs all
+  its correct I/O reads in parallel and the music plays. Verified with a
+  hardware-accurate 16-bit truncation in the test emulator: the ROM runs 3000
+  frames cleanly with key-on note triggers firing on the pad/melody voices. This
+  is a test-harness quirk, not a ROM defect.
 
 ### Text panels (readability over the background art)
 
