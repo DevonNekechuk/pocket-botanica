@@ -22,6 +22,12 @@ SMCONVFLAGS := -s -o $(SOUNDBANK) -V -b 5
 
 include $(PVSNESLIB_HOME)/devkitsnes/snes_rules
 
+# The generated data includes are #included by src/main.c, but the
+# toolchain's generic %.obj rule does not track them: a regenerated .inc
+# silently left the stale object in the ROM once already (the font mask
+# off-by-one fix looked like it did nothing). Track them explicitly.
+src/main.obj: res/ui_tiles.inc res/windowsill.inc res/title_bg.inc res/succulent_01.inc
+
 # The prebuilt devkitsnes copy of gfx4snes (as shipped in every upstream release)
 # swaps the red and blue channels of SNES palette output. Use the patched
 # build vendored at ../tools/gfx4snes instead.

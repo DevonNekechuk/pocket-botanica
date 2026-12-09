@@ -18,13 +18,13 @@ game/UI_REWORK_STATUS.md). Blank tile 0 is what makes empty map cells safe.
 Font: the pvsneslib default font's AA/shading indices render as noise over
 panels (ISSUES #1/#2), so we re-rasterize the library font to a pure binary
 tile set. Source shapes come from tools/art/font_glyphs.raw: a 96x64 binary
-mask (12x8 char cells of the 96 glyphs, 0x21-0x7F, 1 = ink) extracted from a
-headless framebuffer dump of a probe ROM that rendered the library font over
-black (only two levels exist in the dump, so thresholding is unambiguous).
-Tile i = char 0x20 + i; tile 0 (space) is fully blank so
-cleared map cells show the art. Letter tiles carry a navy backing (idx 1)
-under the white ink (idx 2) so every glyph cell is an opaque box cell
-(kills the v0.6 panel bleed, ISSUES #1).
+mask holding chars 0x20-0x7F in a 12x8 char grid (space at cell 0, 1 = ink),
+extracted from a headless framebuffer dump of a probe ROM that rendered the
+library font over black (only two levels exist in the dump, so thresholding
+is unambiguous). Tile i = char 0x20 + i, packed from mask cell i; tile 0
+(space) is forced fully blank so cleared map cells show the art. Letter
+tiles carry a navy backing (idx 1) under the white ink (idx 2) so every
+glyph cell is an opaque box cell (kills the v0.6 panel bleed, ISSUES #1).
 
 Panel tiles: 9 8x8 tiles, palette indices into text palette group 0:
   0 transparent (corner clip)  1 navy fill  2 light border  3 mid border
@@ -71,13 +71,16 @@ def pack_tile4(px):
 
 def font_tiles(mask):
     """96 tiles x 32 B, 4bpp. Index map: 0 = transparent, 1 = navy backing,
-    2 = white glyph ink. Tile 0 (char 0x20, space) is fully blank."""
+    2 = white glyph ink. The mask grid holds chars 0x20-0x7F (96 cells,
+    space at cell 0), so tile i (char 0x20+i) packs mask cell i directly.
+    Tile 0 (char 0x20, space) is forced fully blank so cleared map cells
+    show the art; letter tiles carry a navy backing under the white ink."""
     tiles = []
     for i in range(96):
         if i == 0:
             tiles += [0] * 32
             continue
-        r, c = divmod(i - 1, 12)
+        r, c = divmod(i, 12)
         cell = mask[r * 8:r * 8 + 8, c * 8:c * 8 + 8]
         px = [[2 if cell[row, x] else 1 for x in range(8)] for row in range(8)]
         tiles += pack_tile4(px)

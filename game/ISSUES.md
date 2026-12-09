@@ -62,6 +62,13 @@ A running list of open issues, to-dos, and per-build observations.
     `0x5862`, white `0x7FFF`, steel-blue border `0x6A08` (the previous
     RGB555-style constants rendered as dark maroon — the CGRAM word byte
     order confused the design pass).
+  - **Character-swap follow-up (same day):** the glyph mask grid holds chars
+    0x20-0x7F (space at cell 0) but the generator indexed cell i-1 for tile i,
+    so every char rendered as glyph(c-1) ("Choose" -> "Bgnnrd"). Fixed to cell
+    i; verified glyph-exact (16/16 + 11/11) on the slot screen. Also: the
+    Makefile now tracks the generated res/*.inc files for src/main.obj — the
+    toolchain's generic rule didn't, so a regenerated .inc silently left the
+    stale object in the ROM once (the fix looked like it did nothing).
 - **Headless verification (snes9x fork, 256x224 RGB555 captures):**
   - Title art renders fully (43008/43008 counted px non-black; was 0).
   - Save-slot panel: navy fill (2,3,22) n=10619, white ink/border n=1561,
