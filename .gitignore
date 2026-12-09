@@ -29,6 +29,10 @@ pvsneslib-home/pvsneslib/vscode-template/
 # in game/res/) ----
 /artwork_source/
 
+# ---- personal planning notes (kept local only, never published) ----
+/inspiration.md
+/start.md
+
 # ---- build intermediates (musiclab) ----
 musiclab/*.obj
 musiclab/*.ps

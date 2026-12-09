@@ -71,10 +71,11 @@ Emulator notes: [`EMULATOR.md`](EMULATOR.md).
 | `musiclab/` | Standalone music listening ROM + track experiments |
 | `tools/` | Art pipeline (`prepare_art.py`, `gen_ui_tiles.py`), patched `gfx4snes`, music generators |
 | `pvsneslib-home/` | Vendored PVSnesLib toolchain |
-| `DESIGN.md`, `game/IMPLEMENTATION_SPEC.md`, `NOTES.md`, `start.md`, `inspiration.md` | Design notes, spec, references |
+| `DESIGN.md`, `game/IMPLEMENTATION_SPEC.md`, `NOTES.md` | Design notes, spec, references |
 
-`artwork_source/` (hi-res originals) and `samples/` (SNES-extracted audio rips
-used only as musiclab reference) are intentionally not tracked.
+`artwork_source/` (hi-res originals), `samples/` (SNES-extracted audio rips
+used only as musiclab reference) and the personal planning notes
+(`start.md`, `inspiration.md`) are intentionally not tracked.
 
 ## License
 
