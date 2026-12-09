@@ -12,7 +12,7 @@ the .pic sheets produced by gfx4snes tiles_save():
 Anything else is fetched misaligned: a 16-byte-per-tile font under a 4bpp
 fetch turns every tile-0 (space / cleared cell) into half of glyph 0 plus
 half of glyph 1 -- non-blank, so the text layer paints the whole screen and
-Z-blocks the art layer behind it (the v0.10 black screen, see
+Z-blocks the art layer behind it (the v0.9 black screen, see
 game/UI_REWORK_STATUS.md). Blank tile 0 is what makes empty map cells safe.
 
 Font: the pvsneslib default font's AA/shading indices render as noise over

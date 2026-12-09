@@ -1,8 +1,8 @@
-# UI rework — status: FIXED, headless-verified (2026-12-08)
+# UI rework — status: SHIPPED as build 010 / v0.9 (2026-12-09)
 
-The v0.10 text-readability surgery is **implemented and verified headless**;
-awaiting user emulator confirmation before formalizing as build 010
-(ISSUES.md has the "Post-009 — un-archived" section ready).
+The v0.9 text-readability surgery is implemented, headless-verified, user-
+confirmed on the emulator, and formalized as build 010 (`ISSUES.md` build
+log, archive `pocketbotanica.sfc.010`).
 
 This document keeps the debug findings — they are expensive to re-derive and
 relevant to any future UI/PPU work.
@@ -28,7 +28,7 @@ relevant to any future UI/PPU work.
      dark maroon.** Comment added to prevent recurrence.
    - Temp probe removed; stale comments corrected (panels are text-layer
      tiles, 4bpp; no art-layer tile window games).
-4. `game/ISSUES.md` — tracker rebuilt: #1/#2/#7/#9 closed (v0.10 section),
+4. `game/ISSUES.md` — tracker rebuilt: #1/#2/#7/#9 closed (v0.9 section),
    new cosmetic #10 (text layer VOffset=1 -> UI sits 1 px high; internally
    consistent, harmless).
 
@@ -91,9 +91,8 @@ capstone 65816 mode (broken).
 
 ## Next
 
-1. User emulator pass: title, slots, hub, shop, encyclopedia, sleep — ground
-   truth for colors (navy/white/steel), borders, glyph crispness, music, and
-   the pre-existing stripes (#8).
-2. On approval: formalize build 010 — ISSUES.md section finalize, archive
-   `pocketbotanica.sfc.010`, tag, push (needs GitHub PAT).
+1. ~~User emulator pass~~ done 2026-12-09: boxes render correctly; the
+   character-swap follow-up was caught on the user's emulator and fixed.
+2. ~~Formalize build 010~~ done: archived `.sfc.010` = `pocketbotanica-v0.9.sfc`,
+   ISSUES.md build log updated. Push to GitHub pending credentials.
 3. Open backlog afterwards: #10, #8, #3, #6, loop throttling re-check.

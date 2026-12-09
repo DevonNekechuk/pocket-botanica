@@ -933,7 +933,7 @@ static void text_commit(void)
     dmaCopyVram(scr_txt_font_map, VRAM_TEXT_MAP, 0x800);
 }
 
-/* Text panels (v0.10: FFVI-style boxes in the text tilemap, 4bpp tiles)
+/* Text panels (v0.9: FFVI-style boxes in the text tilemap, 4bpp tiles)
  *
  * v0.6 drew the box in the BG1 text tilemap as chars 96..104 and it worked
  * on real hardware; its one flaw (ISSUES #1) was that glyph cells replaced
@@ -2395,7 +2395,7 @@ int main(void)
     consoleSetTextOffset(0);
     consoleInitDefaultText(0);      /* also forces the screen blank */
 
-    /* Text palette, binary font and panel tiles (v0.10 text readability).
+    /* Text palette, binary font and panel tiles (v0.9 text readability).
      * The font DMA must follow consoleInitDefaultText()'s library-font DMA;
      * both the font and the box tiles are 4bpp (32 B/tile), matching the
      * stride the text layer fetches. The screen is still force-blanked here. */

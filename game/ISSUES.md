@@ -7,7 +7,7 @@ A running list of open issues, to-dos, and per-build observations.
 - **Numbering scheme.** Every build gets a sequential **build number**
   (`001`, `002`, …) that matches `game/archive-builds/pocketbotanica.sfc.NNN`.
   Major-revision labels (v0.4, v0.5, v0.6, …) are noted on top of a build when
-  one applies. The next build to be made is **010**.
+  one applies. The next build to be made is **011**.
 - **Open Issues** below is the live backlog (things not yet fixed). Each item
   gets a stable `[#N]` id and a tag. Move an item to a build's section (and mark
   it Fixed) when it ships.
@@ -25,7 +25,7 @@ A running list of open issues, to-dos, and per-build observations.
 |----|-----|-----|--------|---------|
 | #3 | major | art | open | Production art: office/patio/basement/greenhouse backgrounds are still single-color placeholders. Title + windowsill shipped real art in build 009; the rest follows the same BG pipeline (see `IMPLEMENTATION_SPEC.md`). |
 | #5 | minor | build | open | Pre-existing compiler pointer-qualifier warnings (~lines 1141, 1343–1362 in `src/main.c`) are ignored. Clean up when convenient. |
-| #6 | minor | art | open | Art vibrancy/hue refinement backlog: current pass is frozen (post-009, un-archived). Wall hue cast still cooler than the v0.5 reference; the on-screen R/B mirror of pipeline PNGs is unresolved; remaining locations still placeholders (#3). Full experiment log, knobs and open items in `tools/art/PROGRESS.md`. |
+| #6 | minor | art | open | Art vibrancy/hue refinement backlog: pass shipped in build 010 (v0.9); refinement backlog continues. Wall hue cast still cooler than the v0.5 reference; the on-screen R/B mirror of pipeline PNGs is unresolved; remaining locations still placeholders (#3). Full experiment log, knobs and open items in `tools/art/PROGRESS.md`. |
 | #8 | minor | art | open | Pre-existing artifact: vertical 2px-wide black dashed stripes at x ≡ 3,4 (mod 8), full screen height, over the art layer — visible in user emulator screenshots too, so not harness-only. Suspect systematic zero bits in the `.pic` sheet (index-0 pixels at columns 3-4) or an interlace-like fetch artifact. Present since at least v0.6; investigate with the art pipeline pass (#6). |
 | #10 | cosmetic | render | open | The text layer carries VOffset=1 (library default), so text/panels sit 1 px higher than the art grid. Both text and panel cells share the layer, so the UI is internally consistent and the shift is visually negligible; zero it (consoleSetTextOffset / BG1OInMode) if a future screen needs pixel-precise alignment with art. |
 
@@ -33,11 +33,12 @@ A running list of open issues, to-dos, and per-build observations.
 
 ## Build Log
 
-### Post-009 — un-archived (v0.10 text-readability UI rework, awaiting user emulator check)
+### Build 010 — v0.9 (current)
 
-- **Do NOT archive yet**: awaiting user emulator confirmation, then this
-  becomes build 010.
-- Text readability rework (closes #1, #2; resolves #7 and #9):
+- **ROM:** `game/pocketbotanica.sfc` (md5 `85fdd7e932dec304c3b2ff86f2753a0a`)
+  = `game/archive-builds/pocketbotanica.sfc.010` = `game/pocketbotanica-v0.9.sfc`
+- **Date:** 2026-12-09
+- **Changes — text-readability UI rework (closes #1, #2):**
   - **Black-screen root cause** (introduced mid-rework): the generated font was
     emitted 16 B/tile (2bpp) while the mode-1 text layer fetches 32 B/tile
     (4bpp). Empty map cells then fetch a *non-blank* tile 0, so the text layer
@@ -62,32 +63,33 @@ A running list of open issues, to-dos, and per-build observations.
     `0x5862`, white `0x7FFF`, steel-blue border `0x6A08` (the previous
     RGB555-style constants rendered as dark maroon — the CGRAM word byte
     order confused the design pass).
-  - **Character-swap follow-up (same day):** the glyph mask grid holds chars
-    0x20-0x7F (space at cell 0) but the generator indexed cell i-1 for tile i,
-    so every char rendered as glyph(c-1) ("Choose" -> "Bgnnrd"). Fixed to cell
-    i; verified glyph-exact (16/16 + 11/11) on the slot screen. Also: the
+  - **Character-swap follow-up:** the glyph mask grid holds chars 0x20-0x7F
+    (space at cell 0) but the generator indexed cell i-1 for tile i, so every
+    char rendered as glyph(c-1) ("Choose" -> "Bgnnrd"). Fixed to cell i;
+    verified glyph-exact (16/16 + 11/11) on the slot screen. Also: the
     Makefile now tracks the generated res/*.inc files for src/main.obj — the
     toolchain's generic rule didn't, so a regenerated .inc silently left the
     stale object in the ROM once (the fix looked like it did nothing).
-- **Headless verification (snes9x fork, 256x224 RGB555 captures):**
+- **Changes — art vibrancy pass (from the post-009 un-archived section):**
+  - Title + windowsill art re-quantized through `tools/art/prepare_art.py`
+    with source saturation 1.35 and a post-quantize palette HSV stretch
+    (1.25/1.25); Floyd-Steinberg dither prototyped and rejected (see
+    `tools/art/PROGRESS.md` for the full experiment log E1-E9).
+- **Verification (headless, snes9x fork, 256x224 RGB555 captures) + user
+  emulator:**
   - Title art renders fully (43008/43008 counted px non-black; was 0).
   - Save-slot panel: navy fill (2,3,22) n=10619, white ink/border n=1561,
     steel mid-line n=480, art only at the intentional corner clips; all
-    three space cells inside the panel verified pure navy fill; every glyph
-    of "Choose a save slot:" pixel-exact vs the font mask (16/16).
+    space cells inside the panel pure navy fill; every glyph pixel-exact vs
+    the font mask.
   - Hub: status/menu/reveal panels + text verified via VRAM/WRAM map dumps
-    and color census.
-- ROM: tree `game/pocketbotanica.sfc` (256 KB), successor of the art-pass ROM.
-
-### Post-009 — un-archived (art vibrancy pass, frozen)
-
-- Tree ROM `game/pocketbotanica.sfc` md5 `d504a4d030577e89a55b8da6a49536e2`,
-  successor of 009. **Not archived**: the next formal build (010) will carry
-  the gameplay work; artwork refinement resumes later (open issue #6).
-- Title + windowsill art re-quantized through `tools/art/prepare_art.py`
-  with source saturation 1.35 and a post-quantize palette HSV stretch
-  (1.25/1.25); Floyd-Steinberg dither prototyped and rejected (see
-  `tools/art/PROGRESS.md` for the full experiment log E1-E9).
+    and color census; user confirmed boxes render correctly on real/emulated
+    hardware and the character-swap fix.
+- **Known issues in this build:** #3 (remaining location backgrounds), #5
+  (pointer-qualifier warns), #6 (art refinement backlog), #8 (stripe
+  artifact), #10 (text VOffset=1).
+- **Observations:**
+  - _(user: tack findings here)_
 
 ### Build 009 — v0.8
 
