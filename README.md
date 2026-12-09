@@ -33,8 +33,15 @@ growth are Stardew-style. Controls: **A** confirm/select, **B** back,
 
 ## Building
 
-The PVSnesLib toolchain is vendored at [`pvsneslib-home/`](pvsneslib-home)
-(the Makefile points at it and errors if `PVSNESLIB_HOME` is already set):
+The PVSnesLib toolchain is third-party and **not tracked in git** — install
+it once (pinned v4.8.0, downloaded from the upstream release):
+
+```sh
+tools/setup_toolchain.sh   # -> pvsneslib-home/pvsneslib (local only)
+```
+
+The Makefiles resolve it repo-relative (`../pvsneslib-home/pvsneslib`) and
+error if `PVSNESLIB_HOME` is already set in the environment:
 
 ```sh
 cd game
@@ -70,7 +77,7 @@ Emulator notes: [`EMULATOR.md`](EMULATOR.md).
 | `game/` | The ROM: `src/main.c` (all game logic), `res/` (converted art + generated tiles), `ISSUES.md` (tracker), `archive-builds/` (released ROMs) |
 | `musiclab/` | Standalone music listening ROM + track experiments |
 | `tools/` | Art pipeline (`prepare_art.py`, `gen_ui_tiles.py`), patched `gfx4snes`, music generators |
-| `pvsneslib-home/` | Vendored PVSnesLib toolchain |
+| `pvsneslib-home/` | PVSnesLib toolchain install — local only, not tracked (`tools/setup_toolchain.sh`) |
 | `DESIGN.md`, `game/IMPLEMENTATION_SPEC.md`, `NOTES.md` | Design notes, spec, references |
 
 `artwork_source/` (hi-res originals), `samples/` (SNES-extracted audio rips

@@ -2,7 +2,7 @@ ifneq ($(strip $(PVSNESLIB_HOME)),)
 $(error "Please create an environment variable PVSNESLIB_HOME by following this guide: https://github.com/alekmaul/pvsneslib/wiki/Installation")
 endif
 
-export PVSNESLIB_HOME := /home/devon/Documents/pocket-botanica/pvsneslib-home/pvsneslib
+export PVSNESLIB_HOME := $(CURDIR)/../pvsneslib-home/pvsneslib
 
 # ROMNAME is used in snes_rules file (game name: Pocket Botanica, see ../DESIGN.md)
 export ROMNAME := pocketbotanica

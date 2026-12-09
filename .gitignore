@@ -14,13 +14,12 @@ game/soundbank.obj
 game/soundbank.bnk
 
 
-# ---- vendored toolchain ----
+# ---- vendored toolchain (third-party, local only; tools/setup_toolchain.sh) ----
 # /pvsneslib/ is an upstream git clone (nested repo); we do not track it. The
 # patched gfx converter is vendored separately at /tools/gfx4snes (tracked).
 /pvsneslib/
-# pvsneslib-home/ is the active toolchain; skip its examples/template.
-pvsneslib-home/pvsneslib/snes-examples/
-pvsneslib-home/pvsneslib/vscode-template/
+# pvsneslib-home/ is the active toolchain install (pinned v4.8.0); not tracked.
+/pvsneslib-home/
 # SNES-extracted audio rips (Square Enix / Nintendo material): kept locally as
 # sample sources for tools/music/, never tracked.
 /samples/
