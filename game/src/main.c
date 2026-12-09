@@ -28,6 +28,7 @@
 #include <snes/input.h>
 
 #include "soundbank.h"
+#include "res/ui_tiles.inc"
 #include "res/windowsill.inc"
 #include "res/title_bg.inc"
 #include "res/succulent_01.inc"
@@ -60,8 +61,11 @@ extern char SOUNDBANK__;
  *                  never re-entered, and both screens re-upload tiles+map+
  *                  palette on every entry, so the hub art may overwrite the
  *                  title region (and vice-versa) without conflict.
- *   0x5000-0x5600  console font tiles (96 glyphs, chars 0x20-0x7F)
- *   0x5600-0x5690  panel box tiles, chars 96..104 (see text_panel)
+ *   0x5000-0x5600  console font tiles (96 glyphs, chars 0x20-0x7F). The
+ *                  binary font in res/ui_tiles.inc is DMA'd over the
+ *                  library default at init (see main()).
+ *   0x5600-0x5690  panel box tiles (9 tiles, text layer chars 96..104;
+ *                  the panel lives in the text tilemap itself, like v0.6)
  *   0x5800-0x5C00  console text tilemap (what BG1 displays)
  *   0x6800-0x6C00  background tilemap (title and hub share it)
  *   0x7800-0x7C00  throwaway text tilemap (NMI writes here; see text_commit)
@@ -70,7 +74,14 @@ extern char SOUNDBANK__;
 #define VRAM_TITLE_TILES   0x1000
 #define VRAM_ART_TILES     0x1000   /* time-shared with the title region (see above) */
 #define VRAM_FONT_TILES    0x5000
-#define VRAM_BOX_TILES     0x5600   /* 9 panel tiles, chars 96..104         */
+/* Panel tiles live in the text tilemap itself (tile indices 96..104, see
+ * BOX_TILE_BASE), DMA'd to VRAM_BOX_TILES. The text layer fetches 4bpp
+ * 32-byte tiles (TileShift=5), and ui_font_bin/ui_box_tiles are generated
+ * in exactly that format (gen_ui_tiles.py) -- same packing as the .pic
+ * sheets. The re-stamp dmaCopyVram() after each bgInitTileSet() is
+ * belt-and-braces in case a future art upload grows into this region. */
+#define VRAM_BOX_TILES     0x5600   /* word addr of ui_box_tiles = text tile 96 */
+#define BOX_TILE_BASE      96       /* text-layer tile index of ui_box_tiles[0] */
 #define VRAM_TEXT_MAP      0x5800
 #define VRAM_ART_MAP       0x6800
 #define VRAM_TEXT_SCRATCH  0x7800
@@ -718,6 +729,19 @@ static void new_save(void)
 #define ART_MAP_MAX 2048
 static u8 art_map_buf[ART_MAP_MAX];
 
+/* Pristine BG2 map source + size, so text_overlay() can restore the map to
+ * art-only every frame before text_panel() patches the current panel rects
+ * (panels must never leak between screens or frames). */
+static const u8 *bg_map_src;
+static u16 bg_map_size;
+
+/* Panel rects drawn this frame (see text_panel), so text_commit() can fill
+ * leftover empty cells inside them (spaces / cleared cells) with the fill
+ * tile after consoleDrawText() has written the glyph cells. */
+static u8 panel_rects[8][4];
+static u8 panel_nrects;
+
+
 /* v0.5 rendering fix: copy a gfx4snes .map into scratch, patching every
  * tilemap word's palette field (bits 10-12) to palette group 1 so the
  * art uses CGRAM colors 16-31 instead of colliding with the text font
@@ -754,6 +778,9 @@ static void load_background(const void *tile_data, const void *pal_data,
 
     bgInitTileSet(1, (void *)tile_data, (void *)pal_data, 1,
                   til_size, pal_size, BG_16COLORS, VRAM_ART_TILES);
+    dmaCopyVram((u8 *)ui_box_tiles, VRAM_BOX_TILES, sizeof(ui_box_tiles));
+    bg_map_src = (const u8 *)map_data;
+    bg_map_size = map_size;
     map_copy_patch_pal((const u8 *)map_data, map_size);
     bgInitMapSet(1, art_map_buf, map_size, SC_32x32, VRAM_ART_MAP);
     bgSetEnable(1);                      /* sleep's clear_bg() disables BG2 */
@@ -843,10 +870,27 @@ static void text_overlay(void)
         n--;
     }
 
+    /* The panel lives in this map now, so clearing it also clears last
+     * frame's panel cells; text_panel() re-patches whichever rects this
+     * frame needs. */
+    panel_nrects = 0;
+
     /* Mark the map dirty so consoleVblank() DMAs the cleared map even on
      * screens that draw no text (e.g. the title, whose art has its own). */
     scr_txt_dirty = 1;
 }
+
+/* Box tile indices are text-layer-relative; ui_box_tiles[] order (generated)
+ * is FILL, TOP, BOT, LEFT, RIGHT, CTL, CTR, CBL, CBR at BOX_TILE_BASE..+8. */
+#define BOX_FILL    (BOX_TILE_BASE + 0)
+#define BOX_TOP     (BOX_TILE_BASE + 1)
+#define BOX_BOT     (BOX_TILE_BASE + 2)
+#define BOX_LEFT    (BOX_TILE_BASE + 3)
+#define BOX_RIGHT   (BOX_TILE_BASE + 4)
+#define BOX_CTL     (BOX_TILE_BASE + 5)
+#define BOX_CTR     (BOX_TILE_BASE + 6)
+#define BOX_CBL     (BOX_TILE_BASE + 7)
+#define BOX_CBR     (BOX_TILE_BASE + 8)
 
 /* Copy the finished RAM tilemap to the visible VRAM tilemap.
  * Called immediately after WaitForVBlank(), i.e. at the start of vblank,
@@ -856,166 +900,79 @@ static void text_overlay(void)
  * the visible one. */
 static void text_commit(void)
 {
-    dmaCopyVram(scr_txt_font_map, VRAM_TEXT_MAP, 0x800);
+    u8 r;
+
+    /* Clear the dirty flag FIRST: the vblank NMI can fire while this commit
+     * is in flight and would reprogram DMA channel 0 for its own transfer.
+     * The flag is set again by consoleDrawText() during the next frame. */
     scr_txt_dirty = 0;
+
+    /* Fill leftover empty cells inside each panel rect with the fill tile.
+     * "Empty" is (cell & 0x1FFF) == 0: a cleared cell (0) or a space that
+     * consoleDrawText() wrote as tile 0 | priority (0x2000). Tile 0 is blank
+     * by design (cleared cells outside panels must show the art), so spaces
+     * inside panels need this fixup or art bleeds through them. Glyph cells
+     * already carry their own navy backing and border cells keep their box
+     * tile, so the box reads as one opaque field. */
+    {
+        u16 *map = (u16 *)scr_txt_font_map;
+        for (r = 0; r < panel_nrects; r++) {
+            u8 y = panel_rects[r][0], x = panel_rects[r][1];
+            u8 w = panel_rects[r][2], h = panel_rects[r][3];
+            u8 rr, cc;
+            u16 *cell;
+            for (rr = 0; rr < h; rr++)
+                for (cc = 0; cc < w; cc++) {
+                    cell = &map[(u16)(y + rr) * 32 + (x + cc)];
+                    if ((*cell & 0x1FFF) == 0)
+                        *cell = BOX_FILL;
+                }
+        }
+    }
+
+    dmaCopyVram(scr_txt_font_map, VRAM_TEXT_MAP, 0x800);
 }
 
-/*---------------------------------------------------------------------------
- * Text panels (v0.6: readability over the background art)
+/* Text panels (v0.10: FFVI-style boxes in the text tilemap, 4bpp tiles)
  *
- * A panel is a rectangle of nine custom 8x8 tiles (solid fill, frame bars,
- * corners) written into the RAM text map with the same 0x2000 attribute
- * consoleDrawText() uses, so panels commit together with the text. The tile
- * pixels live in the free VRAM gap right after the 96-tile font block
- * (0x5600 words) and are DMA'd once at init; map chars 96..104 fetch them
- * from there (tile N data = box base + N*32 bytes).
- *
- * 4bpp planar note: tile bytes are ROW-MAJOR - each row is 4 bytes
- * (plane0, plane1, plane2, plane3), bit 7 = leftmost pixel - and a pixel's
- * color index is plane0 | plane1<<1 | plane2<<2 | plane3<<3. (An earlier
- * build wrote these plane-major and every panel misrender; that, not the
- * palette, was the bug.) Color index 0 is transparent (that is what lets
- * the font read over the art); index 1 is the font's white, so the panel
- * uses index 2 for its slate fill and index 3 for its light frame:
- *   - fill: every pixel = index 2 -> solid slate box (palette word 2).
- *   - frame: 2px bars = index 3   -> light frame  (palette word 3).
- *
- * Palette: text palette 0 word 2 = slate fill, word 3 = light frame
- * (uploaded at init with dmaCopyCGram; consoleSetTextPal is unsafe from C
- * here - it reads its stack args in the caller's accumulator mode).
+ * v0.6 drew the box in the BG1 text tilemap as chars 96..104 and it worked
+ * on real hardware; its one flaw (ISSUES #1) was that glyph cells replaced
+ * the fill cells beneath them, so art bled through the text rows. The fix
+ * is in the font itself: every letter tile now carries a navy backing index
+ * (idx 1) under the white ink (idx 2), so a glyph cell IS an opaque box
+ * cell. text_panel() still stamps the 9 box tiles (chars 96..104, 4bpp,
+ * palette group 0) around the rect, and text_commit() fills leftover empty
+ * cells (cleared cells and spaces, both tile 0) inside the rect with the
+ * fill tile so spaces and gaps read as solid field. One layer, one map, one
+ * DMA per frame: no cross-layer stride or palette games (see ISSUES #7).
  *---------------------------------------------------------------------------*/
 
-/* Nine 8x8 4bpp panel tiles at chars 96..104 (VRAM 0x5600 words).
- *
- * SNES 4bpp tile bytes are ROW-MAJOR: each of the 8 rows is 4 consecutive
- * bytes = plane0, plane1, plane2, plane3, and within a plane byte bit 7 is
- * the leftmost pixel. (Writing them plane-major - 8 bytes per plane - was
- * the source of every earlier "pinstripe"/invisible-fill misrender.)
- *
- * Color indices used (text palette 0): index 2 = slate fill, index 3 = light
- * frame. Index 1 is reserved for the font's white glyphs, index 0 is
- * transparent. A fill row is [00,FF,00,00] (index 2); a frame row is
- * [FF,FF,00,00] (index 3). The frame is a 2px bar along each panel edge. */
-#define BOX_FILL    96
-#define BOX_TOP     97
-#define BOX_BOT     98
-#define BOX_LEFT    99
-#define BOX_RIGHT   100
-#define BOX_CTL     101
-#define BOX_CTR     102
-#define BOX_CBL     103
-#define BOX_CBR     104
-
-static const u8 box_tile_gfx[9 * 32] = {
-    /* FILL */
-    0xFF,0x00,0xFF,0x00,
-    0xFF,0x00,0xFF,0x00,
-    0xFF,0x00,0xFF,0x00,
-    0xFF,0x00,0xFF,0x00,
-    0xFF,0x00,0xFF,0x00,
-    0xFF,0x00,0xFF,0x00,
-    0xFF,0x00,0xFF,0x00,
-    0xFF,0x00,0xFF,0x00,
-    /* TOP */
-    0x00,0x00,0x00,0xFF,
-    0x00,0x00,0x00,0xFF,
-    0xFF,0x00,0xFF,0x00,
-    0xFF,0x00,0xFF,0x00,
-    0xFF,0x00,0xFF,0x00,
-    0xFF,0x00,0xFF,0x00,
-    0xFF,0x00,0xFF,0x00,
-    0xFF,0x00,0xFF,0x00,
-    /* BOT */
-    0xFF,0x00,0xFF,0x00,
-    0xFF,0x00,0xFF,0x00,
-    0xFF,0x00,0xFF,0x00,
-    0xFF,0x00,0xFF,0x00,
-    0xFF,0x00,0xFF,0x00,
-    0xFF,0x00,0xFF,0x00,
-    0x00,0x00,0x00,0xFF,
-    0x00,0x00,0x00,0xFF,
-    /* LEFT */
-    0x3F,0x00,0x3F,0xC0,
-    0x3F,0x00,0x3F,0xC0,
-    0x3F,0x00,0x3F,0xC0,
-    0x3F,0x00,0x3F,0xC0,
-    0x3F,0x00,0x3F,0xC0,
-    0x3F,0x00,0x3F,0xC0,
-    0x3F,0x00,0x3F,0xC0,
-    0x3F,0x00,0x3F,0xC0,
-    /* RIGHT */
-    0xFC,0x00,0xFC,0x03,
-    0xFC,0x00,0xFC,0x03,
-    0xFC,0x00,0xFC,0x03,
-    0xFC,0x00,0xFC,0x03,
-    0xFC,0x00,0xFC,0x03,
-    0xFC,0x00,0xFC,0x03,
-    0xFC,0x00,0xFC,0x03,
-    0xFC,0x00,0xFC,0x03,
-    /* CTL */
-    0x00,0x00,0x00,0xFF,
-    0x00,0x00,0x00,0xFF,
-    0x3F,0x00,0x3F,0xC0,
-    0x3F,0x00,0x3F,0xC0,
-    0x3F,0x00,0x3F,0xC0,
-    0x3F,0x00,0x3F,0xC0,
-    0x3F,0x00,0x3F,0xC0,
-    0x3F,0x00,0x3F,0xC0,
-    /* CTR */
-    0x00,0x00,0x00,0xFF,
-    0x00,0x00,0x00,0xFF,
-    0xFC,0x00,0xFC,0x03,
-    0xFC,0x00,0xFC,0x03,
-    0xFC,0x00,0xFC,0x03,
-    0xFC,0x00,0xFC,0x03,
-    0xFC,0x00,0xFC,0x03,
-    0xFC,0x00,0xFC,0x03,
-    /* CBL */
-    0x3F,0x00,0x3F,0xC0,
-    0x3F,0x00,0x3F,0xC0,
-    0x3F,0x00,0x3F,0xC0,
-    0x3F,0x00,0x3F,0xC0,
-    0x3F,0x00,0x3F,0xC0,
-    0x3F,0x00,0x3F,0xC0,
-    0x00,0x00,0x00,0xFF,
-    0x00,0x00,0x00,0xFF,
-    /* CBR */
-    0xFC,0x00,0xFC,0x03,
-    0xFC,0x00,0xFC,0x03,
-    0xFC,0x00,0xFC,0x03,
-    0xFC,0x00,0xFC,0x03,
-    0xFC,0x00,0xFC,0x03,
-    0xFC,0x00,0xFC,0x03,
-    0x00,0x00,0x00,0xFF,
-    0x00,0x00,0x00,0xFF
-};
-
-/* Text palette 0, 16 words: 0 transparent, 1 white (font glyphs), 2 slate
- * panel fill, 3 light panel frame. Words 4-15 unused. The panel tiles use
- * index 2/3; the font uses index 1, so the two never collide. */
+/* Text palette group 0 (BG1 = font + panel): 0 = transparent, 1 = deep
+ * navy (glyph backing + fill), 2 = white (glyph ink + light border line),
+ * 3 = steel blue (mid border line). Words 4-15 stay zero.
+ * NOTE: CGRAM words are SNES format xBBBBB_GGGGG_RRRRR (blue in the HIGH
+ * bits). Writing RGB555-style constants here renders the wrong colors
+ * (0x0866 looked "navy" in RGB555 but is dark maroon on the SNES).
+ * Encode: (b << 10) | (g << 5) | r, channels 0-31. */
 static const u16 text_pal_ext[16] = {
-    0x0000, 0x7FFF, 0x1883, 0x7BEF,
+    0x0000, 0x5862, 0x7FFF, 0x6A08,
     0x0000, 0x0000, 0x0000, 0x0000,
     0x0000, 0x0000, 0x0000, 0x0000,
     0x0000, 0x0000, 0x0000, 0x0000
 };
 
-/* Palette group 4 (CGRAM words 64-79) for the panel: word 0 transparent,
- * word 1 = slate fill, word 5 = light frame. */
-static const u16 panel_pal[16] = {
-    0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x1862, 0x0000, 0x0000,
-    0x7F76, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000
-};
 
-#define TXT_ATTR    0x3000   /* group-4 palette (bits 10-12 = 4) + priority bit */
 
-/* Draw a bordered, shaded panel of w x h characters at (x, y) in the RAM
- * text map (32x28 char units). Call after text_overlay() and before the
- * consoleDrawText() calls whose area the panel backs. */
+
+/* Draw an FFVI-style panel of w x h characters at (x, y) into the text
+ * tilemap (scr_txt_font_map, 32x32 char units) around and between the
+ * glyphs: call after text_overlay() (which clears the map) and before the
+ * consoleDrawText() calls the panel backs. Palette group 0 = attr 0. */
 static void text_panel(u8 x, u8 y, u8 w, u8 h)
 {
     u16 *map = (u16 *)scr_txt_font_map;
     u8 r, c;
+    u16 t;
 
     if (w < 2 || h < 2) return;
     if ((u8)(x + w) > 32) w = (u8)(32 - x);
@@ -1023,7 +980,6 @@ static void text_panel(u8 x, u8 y, u8 w, u8 h)
 
     for (r = 0; r < h; r++) {
         for (c = 0; c < w; c++) {
-            u8 t;
             if (r == 0 && c == 0)              t = BOX_CTL;
             else if (r == 0 && c == w - 1)     t = BOX_CTR;
             else if (r == h - 1 && c == 0)     t = BOX_CBL;
@@ -1033,10 +989,16 @@ static void text_panel(u8 x, u8 y, u8 w, u8 h)
             else if (c == 0)                   t = BOX_LEFT;
             else if (c == w - 1)               t = BOX_RIGHT;
             else                               t = BOX_FILL;
-            map[(u16)(y + r) * 32 + (x + c)] = TXT_ATTR | t;
+            map[(u16)(y + r) * 32 + (x + c)] = t;
         }
     }
-    scr_txt_dirty = 1;
+    if (panel_nrects < 8) {
+        panel_rects[panel_nrects][0] = y;
+        panel_rects[panel_nrects][1] = x;
+        panel_rects[panel_nrects][2] = w;
+        panel_rects[panel_nrects][3] = h;
+        panel_nrects++;
+    }
 }
 
 /* Bug 3 fix: sprite gfx set uploaded once (first use), not per plant.
@@ -1187,8 +1149,11 @@ static void title_update(void)
                           (&title_bg_tilend - &title_bg_til),
                           (&title_bg_palend - &title_bg_pal),
                           BG_16COLORS, VRAM_TITLE_TILES);
-            map_copy_patch_pal(&title_bg_map,
-                               (u16)((u8 *)&title_bg_mapend - (u8 *)&title_bg_map));
+            dmaCopyVram((u8 *)ui_box_tiles, VRAM_BOX_TILES,
+                        sizeof(ui_box_tiles));   /* re-stamp panel tiles */
+                    bg_map_src = (const u8 *)&title_bg_map;
+            bg_map_size = (u16)((u8 *)&title_bg_mapend - (u8 *)&title_bg_map);
+            map_copy_patch_pal(bg_map_src, bg_map_size);
             bgInitMapSet(1, art_map_buf,
                          (u16)((u8 *)&title_bg_mapend - (u8 *)&title_bg_map),
                          SC_32x32, VRAM_ART_MAP);
@@ -1400,7 +1365,7 @@ static void hub_main_update(void)
             consoleDrawText(4, 20 + i, menu_text[i]);
         }
     }
-    consoleDrawText(2, 27, "A: select   L/R: travel");
+    consoleDrawText(2, 26, "A: select   L/R: travel");   /* row 27 = panel border */
 
     /* Location reveal banner (SPEC 5) */
     if (reveal_timer > 0)
@@ -2383,6 +2348,30 @@ static void sleep_update(void)
  * Main game loop - non-blocking state machine
 =================================================================================*/
 
+/* PROBE: snapshot key video registers into VRAM 0xFE00 every frame, so the
+ * headless DUMP sidecars reveal the exact PPU state at capture time. */
+static void probe_regs(void)
+{
+    static u8 buf[16];
+    buf[0]  = *(vuint8 *)0x2100;   /* INIDISP */
+    buf[1]  = *(vuint8 *)0x2105;   /* BGMODE  */
+    buf[2]  = *(vuint8 *)0x2106;   /* MOSAIC  */
+    buf[3]  = *(vuint8 *)0x2107;   /* BG1SC   */
+    buf[4]  = *(vuint8 *)0x2108;   /* BG2SC   */
+    buf[5]  = *(vuint8 *)0x2109;   /* BG3SC   */
+    buf[6]  = *(vuint8 *)0x210A;   /* BG4SC   */
+    buf[7]  = *(vuint8 *)0x210B;   /* BG12NBA */
+    buf[8]  = *(vuint8 *)0x210C;   /* BG34NBA */
+    buf[9]  = *(vuint8 *)0x210F;   /* BG1HOFS */
+    buf[10] = *(vuint8 *)0x2110;   /* BG1VOFS */
+    buf[11] = *(vuint8 *)0x2111;   /* BG2HOFS */
+    buf[12] = *(vuint8 *)0x2112;   /* BG2VOFS */
+    buf[13] = *(vuint8 *)0x2115;   /* VMAIN   */
+    buf[14] = *(vuint8 *)0x2116;   /* VMADDL  */
+    buf[15] = *(vuint8 *)0x2117;   /* VMADDH  */
+    dmaCopyVram(buf, 0x7F00, sizeof(buf));
+}
+
 int main(void)
 {
     /* Console init: clears VRAM, inits OAM, hooks consoleVblank NMI and
@@ -2406,13 +2395,13 @@ int main(void)
     consoleSetTextOffset(0);
     consoleInitDefaultText(0);      /* also forces the screen blank */
 
-    /* Text palette + panel tiles (v0.6 text readability). The box tiles sit
-     * in the gap right after the font block, so they must follow
-     * consoleInitDefaultText()'s font DMA. The screen is still
-     * force-blanked here. */
+    /* Text palette, binary font and panel tiles (v0.10 text readability).
+     * The font DMA must follow consoleInitDefaultText()'s library-font DMA;
+     * both the font and the box tiles are 4bpp (32 B/tile), matching the
+     * stride the text layer fetches. The screen is still force-blanked here. */
     dmaCopyCGram((u8 *)text_pal_ext, 0, sizeof(text_pal_ext));
-    dmaCopyVram((u8 *)box_tile_gfx, VRAM_BOX_TILES, sizeof(box_tile_gfx));
-    dmaCopyCGram((u8 *)panel_pal, 64, sizeof(panel_pal));
+    dmaCopyVram((u8 *)ui_font_bin, VRAM_FONT_TILES, sizeof(ui_font_bin));
+    dmaCopyVram((u8 *)ui_box_tiles, VRAM_BOX_TILES, sizeof(ui_box_tiles));
 
     /* Set BG mode and hardware pointers; this re-enables NMI (spcBoot
      * disabled it). The screen stays force-blanked. */
@@ -2430,6 +2419,8 @@ int main(void)
     while (1)
     {
         WaitForVBlank();
+        /* E4-A variant: probe_regs() call removed (third per-vblank
+         * channel-0 DMA programmer); function kept above for reference. */
         text_commit();              /* push last frame's map during vblank */
         spcProcess();
 

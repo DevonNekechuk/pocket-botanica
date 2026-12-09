@@ -23,15 +23,54 @@ A running list of open issues, to-dos, and per-build observations.
 
 | ID | Sev | Tag | Status | Summary |
 |----|-----|-----|--------|---------|
-| #1 | major | design | open | Text panel bleed: `consoleDrawText` rewrites text cells to a transparent bg (group 0), so the panel fill doesn't show *behind the glyphs* — thin art bleed on text rows. Fix = render the panel on a BG layer **below** the text layer (e.g. BG2), so it's opaque under BG1 text. |
-| #2 | cosmetic | render | open | Font shading fringe: the font uses color indices 4/5/6/9/10 for anti-alias/shading, but those palette words are `0x0000` → they render as opaque **black** fringe around glyphs (pre-existing). Give those words a dim ink color, or drop the shading indices. |
 | #3 | major | art | open | Production art: office/patio/basement/greenhouse backgrounds are still single-color placeholders. Title + windowsill shipped real art in build 009; the rest follows the same BG pipeline (see `IMPLEMENTATION_SPEC.md`). |
 | #5 | minor | build | open | Pre-existing compiler pointer-qualifier warnings (~lines 1141, 1343–1362 in `src/main.c`) are ignored. Clean up when convenient. |
 | #6 | minor | art | open | Art vibrancy/hue refinement backlog: current pass is frozen (post-009, un-archived). Wall hue cast still cooler than the v0.5 reference; the on-screen R/B mirror of pipeline PNGs is unresolved; remaining locations still placeholders (#3). Full experiment log, knobs and open items in `tools/art/PROGRESS.md`. |
+| #8 | minor | art | open | Pre-existing artifact: vertical 2px-wide black dashed stripes at x ≡ 3,4 (mod 8), full screen height, over the art layer — visible in user emulator screenshots too, so not harness-only. Suspect systematic zero bits in the `.pic` sheet (index-0 pixels at columns 3-4) or an interlace-like fetch artifact. Present since at least v0.6; investigate with the art pipeline pass (#6). |
+| #10 | cosmetic | render | open | The text layer carries VOffset=1 (library default), so text/panels sit 1 px higher than the art grid. Both text and panel cells share the layer, so the UI is internally consistent and the shift is visually negligible; zero it (consoleSetTextOffset / BG1OInMode) if a future screen needs pixel-precise alignment with art. |
 
 ---
 
 ## Build Log
+
+### Post-009 — un-archived (v0.10 text-readability UI rework, awaiting user emulator check)
+
+- **Do NOT archive yet**: awaiting user emulator confirmation, then this
+  becomes build 010.
+- Text readability rework (closes #1, #2; resolves #7 and #9):
+  - **Black-screen root cause** (introduced mid-rework): the generated font was
+    emitted 16 B/tile (2bpp) while the mode-1 text layer fetches 32 B/tile
+    (4bpp). Empty map cells then fetch a *non-blank* tile 0, so the text layer
+    painted the whole screen at depth 43 with black pixels and Z-blocked the
+    art layer behind it. Debugged to ground truth with an instrumented snes9x
+    fork; format decoded and verified three ways (converter model, on-screen
+    calibration tiles, gfx4snes `tiles_save()` source). Full writeup:
+    `game/UI_REWORK_STATUS.md`.
+  - `tools/art/gen_ui_tiles.py` now emits true SNES 4bpp planar tiles
+    (32 B/tile, bit 7 = leftmost pixel, same packing as the `.pic` sheets):
+    96-glyph binary font (tile 0 = blank so cleared cells stay transparent)
+    + 9 FFVI-style panel tiles. Glyph mask source committed at
+    `tools/art/font_glyphs.raw`.
+  - Every letter tile carries a navy backing index (1) under the white ink
+    (2) — a glyph cell *is* an opaque box cell (#1 fixed without a second
+    layer); shading indices removed (#2 fixed).
+  - Panels live in the text tilemap itself (chars 96..104 at VRAM 0x5600):
+    one layer, one map, one DMA per frame. `text_commit()` fills leftover
+    empty cells *and space cells* (`cell & 0x1FFF == 0`) inside panel rects
+    with the fill tile, so nothing bleeds through.
+  - Text palette fixed to SNES word format `xBBBBB_GGGGG_RRRRR`: navy
+    `0x5862`, white `0x7FFF`, steel-blue border `0x6A08` (the previous
+    RGB555-style constants rendered as dark maroon — the CGRAM word byte
+    order confused the design pass).
+- **Headless verification (snes9x fork, 256x224 RGB555 captures):**
+  - Title art renders fully (43008/43008 counted px non-black; was 0).
+  - Save-slot panel: navy fill (2,3,22) n=10619, white ink/border n=1561,
+    steel mid-line n=480, art only at the intentional corner clips; all
+    three space cells inside the panel verified pure navy fill; every glyph
+    of "Choose a save slot:" pixel-exact vs the font mask (16/16).
+  - Hub: status/menu/reveal panels + text verified via VRAM/WRAM map dumps
+    and color census.
+- ROM: tree `game/pocketbotanica.sfc` (256 KB), successor of the art-pass ROM.
 
 ### Post-009 — un-archived (art vibrancy pass, frozen)
 
@@ -43,7 +82,7 @@ A running list of open issues, to-dos, and per-build observations.
   (1.25/1.25); Floyd-Steinberg dither prototyped and rejected (see
   `tools/art/PROGRESS.md` for the full experiment log E1-E9).
 
-### Build 009 — v0.8 (current)
+### Build 009 — v0.8
 
 - **ROM:** `game/pocketbotanica.sfc` (md5 `e3f9e600d287a49abbaacf3a3e161312`)
   = `game/archive-builds/pocketbotanica.sfc.009` = `game/pocketbotanica-v0.8.sfc`
